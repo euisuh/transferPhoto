@@ -1,5 +1,7 @@
 > Retired project. Source retained for portfolio reference; no active deployment.
 
+<!-- TODO(owner): state why this project was retired. -->
+
 # QR Photo Transfer
 
 Primary setup: one standard-library Python script on an offline Windows PC with FFmpeg → compressed JPEG ZIP batches → bundled Decimen animated QR sender → Android Chrome receiver. Implementation: [`transfer_photos.py`](transfer_photos.py), readable template [`portable_sender.py.in`](portable_sender.py.in), [Decimen v0.5.3](https://github.com/bashalarmistalt/decimen-optical-transfer/releases/tag/v0.5.3).
@@ -29,7 +31,7 @@ Keep both screens awake. If decoding stalls, start with **Transfer settings → 
 
 For smaller files, use `--edge 1280 --quality 5`; visually check a sample before processing the entire folder. `--output "C:\QRTransfer"` selects a new output folder; existing folders are refused. Failures produce `errors.txt` and a nonzero exit status, while successfully compressed images remain available. Source: [`portable_sender.py.in`](portable_sender.py.in).
 
-**Verified here:** generated script copied alone to an isolated directory, executed with `python -I -S`, compressed images, preserved originals, produced valid ZIPs, extracted the byte-identical release sender, and preserved license notices. Browser smoke check displayed a QR stream from the extracted sender. **Not verified:** execution on Windows or a physical Android camera transfer. Evidence: [`tests/test_portable.py`](tests/test_portable.py), session observations recorded in [`HANDOFF-codex-2.md`](HANDOFF-codex-2.md).
+**Verified here:** generated script copied alone to an isolated directory, executed with `python -I -S`, compressed images, preserved originals, produced valid ZIPs, extracted the byte-identical release sender, and preserved license notices. Browser smoke check displayed a QR stream from the extracted sender. **Not verified:** execution on Windows or a physical Android camera transfer. Evidence: [`tests/test_portable.py`](tests/test_portable.py), session observations recorded in `HANDOFF-codex-2.md` (file no longer in the repository).
 
 Developer rebuild (not needed internally): `python3 tools/build_portable.py`. It reuses the shared compressor and the checksum-verified vendored release. [`vendor provenance`](vendor/decimen/README.md).
 
