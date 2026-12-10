@@ -120,3 +120,7 @@ npm run build
 Tests exercise an actual FFmpeg JPEG encoded into rendered QR pixels, decoded by jsQR, then reconstructed byte for byte. They also cover missing frames, duplicate frames, ordering, checksum failure, unsafe metadata, compression size/dimension bounds, preservation of originals, existing-output refusal, and corrupt inputs. Sources: [`tests/protocol.test.js`](tests/protocol.test.js), [`tests/test_compress.py`](tests/test_compress.py).
 
 QR libraries: [node-qrcode](https://github.com/soldair/node-qrcode), [jsQR](https://github.com/cozmo/jsQR). Bundled locally; no CDN needed during transfer.
+
+## License
+
+Original code in this repository is MIT licensed ([LICENSE](LICENSE)). The bundled Decimen sender under `vendor/decimen/` (and the copy embedded in the generated `transfer_photos.py`) is a separate project under AGPL-3.0; see `vendor/decimen/LICENSE` and `vendor/decimen/NOTICE`.
