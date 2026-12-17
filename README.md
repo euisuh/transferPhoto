@@ -1,7 +1,5 @@
 > Retired project. Source retained for portfolio reference; no active deployment.
 
-<!-- TODO(owner): state why this project was retired. -->
-
 # QR Photo Transfer
 
 [![ci](https://github.com/euisuh/transferPhoto/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/transferPhoto/actions/workflows/ci.yml)
