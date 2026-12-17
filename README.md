@@ -4,6 +4,8 @@
 
 # QR Photo Transfer
 
+[![ci](https://github.com/euisuh/transferPhoto/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/transferPhoto/actions/workflows/ci.yml)
+
 Primary setup: one standard-library Python script on an offline Windows PC with FFmpeg → compressed JPEG ZIP batches → bundled Decimen animated QR sender → Android Chrome receiver. Implementation: [`transfer_photos.py`](transfer_photos.py), readable template [`portable_sender.py.in`](portable_sender.py.in), [Decimen v0.5.3](https://github.com/bashalarmistalt/decimen-optical-transfer/releases/tag/v0.5.3).
 
 ## Windows: copy one file
