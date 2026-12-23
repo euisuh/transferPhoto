@@ -1,4 +1,4 @@
-const CACHE = 'qr-photo-v4';
+const CACHE = 'qr-photo-v5';
 const SHELL = ['./', './index.html', './style.css', './app.js', './manifest.json'];
 const SHELL_URLS = new Set(SHELL.map(path => new URL(path, self.registration.scope).href));
 self.addEventListener('install', event => {

@@ -25,6 +25,7 @@ import zlib
 # Release assets and license notices; no download occurs on the internal PC.
 BUNDLED_ASSETS = "@ASSETS@"
 SENDER_SHA256 = "b3c1445849dcde2c8f0562de55b9ea9f8966a1eb37c04abdedf05da5ffb8efde"
+VERSION = "@VERSION@"
 BATCH_BYTES = 32 * 1024 * 1024
 
 
@@ -66,7 +67,7 @@ def make_batches(photos, output, limit=BATCH_BYTES):
             with zipfile.ZipFile(candidate) as bundle:
                 if bundle.namelist() != [photo.name for photo in batch] or bundle.testzip() is not None:
                     raise ValueError("ZIP validation failed")
-            publish_file(candidate, archive)
+            publish_file(candidate, archive, allow_copy=True)
         archives.append(archive)
     return archives
 
@@ -130,8 +131,8 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg"):
     if not archives:
         raise ValueError("All images failed. See " + str(output / "errors.txt"))
     steps = [
-        "PHONE: Open https://decimen.app/receive/ in Chrome before going offline.",
-        "Install/cache the app, then use airplane mode with Wi-Fi off.",
+        "PHONE: Open https://euisuh.github.io/transferPhoto/decimen/v0.5.3/receive/ in Chrome before going offline.",
+        "Install/cache the app and confirm it reopens with airplane mode on and Wi-Fi off.",
         "PC: Open sender.html in Chrome/Edge. Select one ZIP below.",
         "QR starts when the file is selected. Click QR for fullscreen.",
         "PHONE: Start camera, receive, Save; then PC selects the next ZIP.",
@@ -156,7 +157,9 @@ def main():
     parser.add_argument("--quality", type=int, default=3, help="FFmpeg JPEG quality, 1 best, 31 lowest")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg command or full path to ffmpeg.exe")
     parser.add_argument("--no-open", action="store_true", help="Prepare files without opening a browser")
+    parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
+    print("QR Photo Transfer " + VERSION, flush=True)
     try:
         if args.folder is None:
             entered = input("Image folder: ").strip().strip('"')

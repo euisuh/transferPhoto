@@ -41,6 +41,7 @@ class PortableTests(unittest.TestCase):
                                  "--output", str(output), "--no-open"], cwd=self.root,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("QR Photo Transfer " + portable.VERSION, result.stdout)
         self.assertEqual(photo.read_bytes(), original)
         archives = list(output.glob("*.zip"))
         self.assertEqual(len(archives), 1)
@@ -53,11 +54,26 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256((output / "sender.html").read_bytes()).hexdigest(), portable.SENDER_SHA256)
         self.assertTrue((output / "LICENSE.decimen").is_file())
         self.assertTrue((output / "NOTICE.decimen").is_file())
-        self.assertIn("decimen.app/receive/", (output / "TRANSFER-STEPS.txt").read_text())
+        self.assertIn("https://euisuh.github.io/transferPhoto/decimen/v0.5.3/receive/", (output / "TRANSFER-STEPS.txt").read_text())
         result = subprocess.run([sys.executable, "-I", "-S", str(script), str(source),
                                  "--output", str(output), "--no-open"], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(photo.read_bytes(), original)
+
+    def test_version_requires_no_input(self):
+        result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), "--version"],
+                                check=True, capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), portable.VERSION)
+
+    @unittest.skipIf(os.name == "nt", "Windows uses non-overwriting rename")
+    def test_zip_can_publish_without_hard_links(self):
+        photo = self.root / "photo.jpg"
+        photo.write_bytes(b"photo")
+        with patch.object(portable.os, "link", side_effect=PermissionError) as link:
+            [archive] = portable.make_batches([photo], self.root)
+        link.assert_called_once()
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(bundle.read(photo.name), b"photo")
 
     def test_batches_split_at_actual_size_including_unicode_zip_headers(self):
         photos = []

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import jsQR from 'jsqr';
 import { cameraVideo, launchCamera, sampleJPEG, serve } from '../tools/optical-fixture.js';
 import { createTransfer } from '../web/protocol.js';
 
@@ -13,7 +14,8 @@ test('camera saves a byte-identical JPEG and withholds an undecodable image', { 
   t.after(() => server.kill());
 
   const jpeg = await sampleJPEG();
-  for (const bytes of [jpeg, Uint8Array.of(0xff, 0xd8, 0xff, 0xd9)]) {
+  const oversized = Uint8Array.of(0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x40, 0, 0x40, 0, 1, 1, 0x11, 0, 0xff, 0xd9);
+  for (const bytes of [jpeg, Uint8Array.of(0xff, 0xd8, 0xff, 0xd9), oversized]) {
     const valid = bytes === jpeg;
     const transfer = await createTransfer(bytes, 'photos/camera.JPEG');
     const video = join(directory, valid ? 'valid.y4m' : 'invalid.y4m');
@@ -21,7 +23,26 @@ test('camera saves a byte-identical JPEG and withholds an undecodable image', { 
     const browser = await launchCamera(video);
     try {
       const page = await browser.newPage({ acceptDownloads: true });
+      if (valid) {
+        await page.goto(url);
+        await page.locator('#photos').setInputFiles({ name: 'camera.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(jpeg) });
+        await page.waitForFunction(() => !document.querySelector('#next').disabled);
+        for (let index = 0; index < transfer.count; index++) {
+          const pixels = await page.locator('#qr').evaluate(canvas => {
+            const { width, height } = canvas;
+            return { width, height, data: Array.from(canvas.getContext('2d').getImageData(0, 0, width, height).data) };
+          });
+          const code = jsQR(Uint8ClampedArray.from(pixels.data), pixels.width, pixels.height);
+          assert.equal(JSON.parse(code.data)[4], index);
+          await page.locator('#next').click();
+        }
+      } else {
+        await page.addInitScript(() => {
+          window.createImageBitmap = () => { throw new Error('Unexpected JPEG allocation'); };
+        });
+      }
       await page.goto(url + '/#receive');
+      await page.reload();
       assert.equal(await page.locator('#save').isHidden(), true);
       await page.locator('#camera').click();
       if (valid) {
@@ -30,7 +51,8 @@ test('camera saves a byte-identical JPEG and withholds an undecodable image', { 
         assert.equal(download.suggestedFilename(), 'camera.jpg');
         assert.deepEqual(new Uint8Array(await readFile(await download.path())), jpeg);
       } else {
-        await page.getByText('could not be decoded', { exact: false }).waitFor({ timeout: 10_000 });
+        const error = bytes === oversized ? 'exceeds the supported dimensions' : 'could not be decoded';
+        await page.getByText(error, { exact: false }).waitFor({ timeout: 10_000 });
         assert.equal(await page.locator('#save').isHidden(), true);
       }
     } finally {

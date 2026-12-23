@@ -1,5 +1,6 @@
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
+import { checkDimensions, jpegDimensions } from './jpeg.js';
 import { createTransfer, frame, Receiver, CHUNK_BYTES, MAX_BYTES } from './protocol.js';
 
 const $ = id => document.getElementById(id);
@@ -33,6 +34,7 @@ function mode(receive) {
   $('receive-tab').setAttribute('aria-pressed', String(receive));
   if (receive) stopPlayback(); else stopCamera();
   location.hash = receive ? 'receive' : 'send';
+  if (!receive && transfer) draw().catch(error => { $('send-status').textContent = error.message; });
 }
 $('send-tab').onclick = () => mode(false);
 $('receive-tab').onclick = () => mode(true);
@@ -40,9 +42,21 @@ mode(location.hash === '#receive');
 
 async function draw() {
   if (!transfer) return;
-  await QRCode.toCanvas($('qr'), frame(transfer, index), { errorCorrectionLevel: 'M', margin: 4, width: 680 });
+  const canvas = $('qr');
+  const data = frame(transfer, index);
+  const options = { errorCorrectionLevel: 'M', margin: 4 };
+  const modules = QRCode.create(data, options).modules.size + 2 * options.margin;
+  const parent = canvas.parentElement;
+  const { paddingLeft, paddingRight } = getComputedStyle(parent);
+  const available = parent.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
+  const scale = Math.max(1, Math.floor(Math.min(680, available) / modules));
+  await QRCode.toCanvas(canvas, data, { ...options, scale });
   $('frame-status').textContent = `Frame ${index + 1} / ${transfer.count}. Loop repeats until phone receives every frame.`;
 }
+
+window.addEventListener('resize', () => {
+  if (!$('sender').hidden) draw().catch(error => { $('send-status').textContent = error.message; });
+});
 
 async function choose() {
   stopPlayback();
@@ -106,15 +120,16 @@ async function complete() {
   $('camera').disabled = true;
   try {
     const bytes = await receiver.finish();
+    const dimensions = jpegDimensions(bytes);
+    if (!dimensions) throw new Error('Received JPEG could not be decoded.');
+    checkDimensions(dimensions);
     const blob = new Blob([bytes], { type: 'image/jpeg' });
     const bitmap = await createImageBitmap(blob).catch(() => {
       throw new Error('Received JPEG could not be decoded.');
     });
     const { width, height } = bitmap;
     bitmap.close();
-    if (!width || !height || width > 32768 || height > 32768 || width * height > 100_000_000) {
-      throw new Error('Received JPEG exceeds the supported dimensions.');
-    }
+    checkDimensions({ width, height });
     photoURL = URL.createObjectURL(blob);
     $('preview').src = photoURL;
     $('preview').hidden = false;

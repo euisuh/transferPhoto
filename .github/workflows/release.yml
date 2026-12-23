@@ -7,7 +7,19 @@ permissions:
   contents: write
 
 jobs:
+  ancestry:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Require tag to be reachable from portfolio
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/portfolio
+
   test:
+    needs: ancestry
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -27,7 +39,10 @@ jobs:
         run: |
           python3 tools/build_portable.py
           git diff --exit-code
+          python3 tools/build_portable.py --version "$RELEASE_TAG"
+          test "$(python3 -I -S transfer_photos.py --version)" = "$RELEASE_TAG"
           cmp transfer_photos.py transfer_photos.txt
           sha256sum transfer_photos.py transfer_photos.txt > SHA256SUMS.txt
+          { cat docs/release-notes.md; printf '\n```text\n'; cat SHA256SUMS.txt; printf '```\n'; } > release-notes.md
           gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" \
-            --notes-file SHA256SUMS.txt transfer_photos.py transfer_photos.txt SHA256SUMS.txt
+            --generate-notes --notes-file release-notes.md transfer_photos.py transfer_photos.txt SHA256SUMS.txt

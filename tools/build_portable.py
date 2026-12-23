@@ -1,10 +1,15 @@
 """Build the standard-library-only transfer_photos.py from vendored release assets."""
+import argparse
 import ast
 import base64
 import hashlib
 import json
 from pathlib import Path
 import zlib
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--version", default="dev", help="Version to embed in generated scripts")
+args = parser.parse_args()
 
 root = Path(__file__).resolve().parent.parent
 vendor = root / "vendor" / "decimen"
@@ -29,6 +34,7 @@ parts = [ast.get_source_segment(source, node) for node in ast.parse(source).body
                                               for target in node.targets))]
 template = (root / "portable_sender.py.in").read_text()
 script = template.replace("# @COMPRESSOR@", "\n\n".join(parts)).replace('"@ASSETS@"', repr(encoded))
+script = script.replace('"@VERSION@"', repr(args.version))
 compile(script, "transfer_photos.py", "exec")
 for name in ("transfer_photos.py", "transfer_photos.txt"):
     (root / name).write_bytes(script.encode("utf-8"))

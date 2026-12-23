@@ -16,13 +16,16 @@ export async function sampleJPEG() {
   return new Uint8Array(stdout);
 }
 
-export async function serve() {
-  const server = spawn('python3', ['serve.py', '--port', '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
+export async function serve(directory) {
+  const args = directory
+    ? ['-u', '-m', 'http.server', '0', '--bind', '127.0.0.1', '--directory', directory]
+    : ['serve.py', '--port', '0'];
+  const server = spawn('python3', args, { stdio: ['ignore', 'pipe', 'inherit'] });
   const [address] = await Promise.race([
     once(server.stdout, 'data'),
     once(server, 'exit').then(([code]) => { throw new Error(`serve.py exited with status ${code}`); }),
   ]);
-  return { server, url: address.toString().trim().split(' ').at(-1) };
+  return { server, url: address.toString().match(/http:\/\/127\.0\.0\.1:\d+/)[0] };
 }
 
 export async function cameraVideo(path, transfer, { fps = 3, cameraFPS = 30, drop = 0, blur = 0, moire = 0, ecc = 'M' } = {}) {
@@ -48,18 +51,23 @@ export async function cameraVideo(path, transfer, { fps = 3, cameraFPS = 30, dro
       return Math.max(16, Math.min(235, Math.round(average + band)));
     });
   });
-  const neutralChroma = Buffer.alloc(size * size / 2, 128);
   const blank = Buffer.alloc(size * size, 235);
-  const video = createWriteStream(path);
-  const done = once(video, 'finish');
-  video.write(`YUV4MPEG2 W${size} H${size} F${cameraFPS}:1 Ip A1:1 C420jpeg\n`);
-  // Omit selected slots in the first loop only, so the second loop can recover them.
-  for (let sample = 0; sample < Math.ceil(2 * transfer.count * cameraFPS / fps); sample++) {
+  const samples = Array.from({ length: Math.ceil(2 * transfer.count * cameraFPS / fps) }, (_, sample) => {
     const slot = Math.floor(sample * fps / cameraFPS);
     const missing = drop && slot < transfer.count && (slot + 1) % drop === 0;
-    if (!video.write(Buffer.concat([
-      Buffer.from('FRAME\n'), missing ? blank : pictures[slot % transfer.count], neutralChroma,
-    ]))) await once(video, 'drain');
+    return missing ? blank : pictures[slot % transfer.count];
+  });
+  await writeCameraVideo(path, samples, size, cameraFPS);
+}
+
+export async function writeCameraVideo(path, samples, size, fps) {
+  const chroma = Buffer.alloc(size * size / 2, 128);
+  const frameHeader = Buffer.from('FRAME\n');
+  const video = createWriteStream(path);
+  const done = once(video, 'finish');
+  video.write(`YUV4MPEG2 W${size} H${size} F${fps}:1 Ip A1:1 C420jpeg\n`);
+  for (const gray of samples) {
+    if (!video.write(Buffer.concat([frameHeader, gray, chroma]))) await once(video, 'drain');
   }
   video.end();
   await done;
@@ -68,9 +76,9 @@ export async function cameraVideo(path, transfer, { fps = 3, cameraFPS = 30, dro
 export function launchCamera(path) {
   return chromium.launch({
     ...(process.env.CHROME_CHANNEL && { channel: process.env.CHROME_CHANNEL }),
-    args: [
+    args: path ? [
       '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
       `--use-file-for-fake-video-capture=${path}`,
-    ],
+    ] : [],
   });
 }

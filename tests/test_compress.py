@@ -38,7 +38,8 @@ class CompressionTests(unittest.TestCase):
         self.assertLessEqual(max(dimensions.values()), 1280)
         self.assertEqual(original, hashlib.sha256(self.photo.read_bytes()).digest())
         before = photo.read_bytes()
-        self.assertEqual(compress_tree(self.source, self.output), [Path("nested/photo.png")])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(compress_tree(self.source, self.output), [Path("nested/photo.png")])
         self.assertEqual(before, photo.read_bytes())
 
     def test_nested_output_and_invalid_limits_rejected(self):
@@ -82,6 +83,29 @@ class CompressionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "timed out"):
                 compress(self.photo, destination)
         self.assertFalse(destination.exists())
+
+    def test_truncated_jpeg_is_rejected(self):
+        intact = self.root / "intact.jpg"
+        compress(self.photo, intact, edge=640)
+        content = intact.read_bytes()
+        truncated = self.source / "truncated.jpg"
+        truncated.write_bytes(content[:len(content) // 2])
+        with self.assertRaises(subprocess.CalledProcessError):
+            compress(truncated, self.output / "truncated.jpg")
+        self.assertFalse((self.output / "truncated.jpg").exists())
+
+    def test_scan_error_is_reported_alongside_success(self):
+        blocked = self.source / "blocked"
+
+        def walk(folder, onerror):
+            self.assertEqual(folder, self.source.resolve())
+            onerror(PermissionError(13, "Permission denied", str(blocked.resolve())))
+            yield str(self.photo.parent.resolve()), [], [self.photo.name]
+
+        with patch("compress.os.walk", side_effect=walk), redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(compress_tree(self.source, self.output), [Path("blocked")])
+        self.assertIn("FAILED blocked", report.getvalue())
+        self.assertTrue((self.output / "nested" / "photo.png.jpg").is_file())
 
     def test_empty_photo_folder_is_not_reported_as_success(self):
         empty = self.root / "empty"

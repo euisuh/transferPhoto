@@ -38,15 +38,19 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
+    source = source.resolve()
+    with source.open("rb") as image:
+        # FFmpeg can prefer the sequence demuxer for otherwise valid JPEGs.
+        input_format = ["-f", "jpeg_pipe"] if image.read(2) == b"\xff\xd8" else []
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         candidate = Path(temporary) / "photo.jpg"
         for _ in range(20):
             scale = f"scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease"
             try:
                 subprocess.run([
-                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-y",
                     "-format_whitelist", IMAGE_DEMUXERS, "-protocol_whitelist", "file",
-                    "-max_pixels", "100000000", "-i", str(source.resolve()),
+                    "-max_pixels", "100000000", "-err_detect", "explode", *input_format, "-i", str(source),
                     "-frames:v", "1", "-vf", scale, "-map_metadata", "-1",
                     "-c:v", "mjpeg", "-q:v", str(quality),
                     "-pix_fmt", "yuvj420p", "-update", "1", str(candidate),
@@ -69,7 +73,15 @@ def compress_tree(source, output, edge=2048, quality=3, max_bytes=MAX_BYTES):
     if not 16 <= edge <= 32768 or not 1 <= quality <= 31 or not 1024 <= max_bytes <= MAX_BYTES:
         raise ValueError("Use edge 16–32768, quality 1–31, max-bytes 1024–10000000")
     failures, count = [], 0
-    for photo in sorted(source.rglob("*")):
+    def scan_error(error):
+        relative = Path(error.filename).relative_to(source)
+        failures.append(relative)
+        print(f"FAILED {relative}: {error}")
+
+    photos = (Path(folder) / name
+              for folder, _, names in os.walk(source, onerror=scan_error)
+              for name in names)
+    for photo in sorted(photos):
         if photo.is_symlink() or not photo.is_file() or photo.suffix.lower() not in EXTENSIONS:
             continue
         relative = photo.relative_to(source)
