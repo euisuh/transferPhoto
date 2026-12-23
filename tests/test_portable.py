@@ -1,6 +1,7 @@
 import hashlib
 from html.parser import HTMLParser
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -76,6 +77,62 @@ class PortableTests(unittest.TestCase):
         link.assert_called_once()
         with zipfile.ZipFile(archive) as bundle:
             self.assertEqual(bundle.read(photo.name), b"photo")
+
+    def test_overlong_filename_fails_fast_and_manifest_lists_hashes(self):
+        # Keep the filename within Linux's 255-byte limit while its ZIP headers exceed the batch limit.
+        long_name = self.root / (("여" * 80) + ".jpg")
+        good = self.root / "good.jpg"
+        long_name.touch()
+        good.touch()
+        output = self.root / "output"
+        calls = []
+
+        def compress(source, destination, edge, quality, max_bytes, ffmpeg):
+            calls.append(source.name)
+            destination.parent.mkdir(exist_ok=True)
+            return destination.write_bytes(b"jpeg")
+
+        with patch.object(portable, "compress", compress), patch.object(portable, "MIB", 550):
+            _, archives, failures = portable.prepare(self.root, output, batch_mib=1)
+        self.assertEqual(calls, ["good.jpg"])
+        self.assertIn("filename too long for batch limit", failures[0])
+        manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest, [{"batch": 1, "of": 1, "zip": archives[0].name,
+                                     "photos": {"good.jpg.jpg": hashlib.sha256(b"jpeg").hexdigest()}}])
+
+    def test_verify_reports_missing_and_mismatched_extracted_files(self):
+        folder = self.root / "extracted"
+        folder.mkdir()
+        (folder / "a.jpg").write_bytes(b"a")
+        (folder / "b.jpg").write_bytes(b"changed")
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps([{"batch": 1, "of": 1, "zip": "photos-001.zip", "photos": {
+            name: hashlib.sha256(data).hexdigest() for name, data in
+            (("a.jpg", b"a"), ("b.jpg", b"b"), ("c.jpg", b"c"))}}]))
+        self.assertEqual(portable.verify(folder, manifest), (1, ["c.jpg"], ["b.jpg"]))
+        script = ROOT / "transfer_photos.py"
+        result = subprocess.run([sys.executable, "-I", "-S", str(script), "--verify", str(folder),
+                                 "--manifest", str(manifest)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("MISSING c.jpg", result.stdout)
+        self.assertIn("MISMATCH b.jpg", result.stdout)
+        (folder / "b.jpg").write_bytes(b"b")
+        (folder / "c.jpg").write_bytes(b"c")
+        self.assertEqual(portable.verify(folder, manifest), (3, [], []))
+
+    def test_verify_accepts_any_matching_duplicate_and_rejects_empty_manifest(self):
+        folder = self.root / "dups"
+        (folder / "old").mkdir(parents=True)
+        (folder / "new").mkdir()
+        (folder / "old" / "a.jpg").write_bytes(b"stale")
+        (folder / "new" / "a.jpg").write_bytes(b"a")
+        manifest = self.root / "m.json"
+        manifest.write_text(json.dumps([{"batch": 1, "of": 1, "zip": "z", "photos": {
+            "a.jpg": hashlib.sha256(b"a").hexdigest()}}]))
+        self.assertEqual(portable.verify(folder, manifest), (1, [], []))
+        manifest.write_text(json.dumps([{"batch": 1, "of": 1, "zip": "z", "photos": {}}]))
+        with self.assertRaisesRegex(ValueError, "no photos"):
+            portable.verify(folder, manifest)
 
     def test_batches_split_at_actual_size_including_unicode_zip_headers(self):
         photos = []

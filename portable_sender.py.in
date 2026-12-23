@@ -16,8 +16,10 @@ import re
 import stat
 import sys
 import shutil
+import struct
 import subprocess
 import tempfile
+import time
 import webbrowser
 import zipfile
 import zlib
@@ -68,7 +70,8 @@ def make_batches(photos, output, limit=BATCH_BYTES):
         archive = output / ("photos-%03d.zip" % index)
         with tempfile.TemporaryDirectory(dir=output) as temporary:
             candidate = Path(temporary) / archive.name
-            with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED) as bundle:
+            with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED,
+                                 strict_timestamps=False) as bundle:  # pre-1980 EXIF dates clamp in the ZIP only
                 for photo in batch:
                     bundle.write(photo, arcname=photo.name)
             if candidate.stat().st_size > limit:
@@ -79,6 +82,39 @@ def make_batches(photos, output, limit=BATCH_BYTES):
             publish_file(candidate, archive, allow_copy=True)
         archives.append(archive)
     return archives
+
+
+def write_manifest(output, archives):
+    """manifest.json beside the ZIPs: batch order and per-photo SHA-256 to check extracted files."""
+    batches = []
+    for index, archive in enumerate(archives, 1):
+        with zipfile.ZipFile(archive) as bundle:
+            photos = {name: hashlib.sha256(bundle.read(name)).hexdigest() for name in bundle.namelist()}
+        batches.append({"batch": index, "of": len(archives), "zip": archive.name, "photos": photos})
+    (output / "manifest.json").write_text(json.dumps(batches, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def verify(folder, manifest=None):
+    """Hash extracted photos against manifest.json. Returns (checked, missing, mismatched)."""
+    folder = Path(folder)
+    manifest = Path(manifest) if manifest else folder / "manifest.json"
+    batches = json.loads(manifest.read_text(encoding="utf-8"))
+    found = {}
+    for path in folder.rglob("*"):
+        if path.is_file():
+            found.setdefault(path.name, []).append(path)
+    checked, missing, mismatched = 0, [], []
+    for batch in batches:
+        for name, digest in batch["photos"].items():
+            if name not in found:
+                missing.append(name)
+            elif any(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path in found[name]):
+                checked += 1  # any matching copy passes; stale duplicates do not decide the result
+            else:
+                mismatched.append(name)
+    if not checked and not missing and not mismatched:
+        raise ValueError("Manifest lists no photos")
+    return checked, missing, mismatched
 
 
 def find_ffmpeg(command):
@@ -149,6 +185,8 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
             original_size = photo.stat().st_size
             # Reserve the stored ZIP headers and UTF-8 filename for a one-photo batch.
             budget = min(MAX_BYTES, limit - 22 - zip_entry_overhead(destination) + 1)
+            if budget < 1:
+                raise ValueError("filename too long for batch limit; raise --batch-mib/--batch-seconds")
             size = compress(photo, destination, edge, quality, budget, executable)
             converted.append(destination)
             print("[%d/%d] %s: %s -> %s bytes" % (index, len(photos), photo.name,
@@ -160,6 +198,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
     if failures:
         (output / "errors.txt").write_text("\n".join(failures), encoding="utf-8")
     archives = make_batches(converted, output, limit=limit)
+    write_manifest(output, archives)
     if not archives:
         raise ValueError("All images failed. See " + str(output / "errors.txt"))
     estimate_rate = bytes_per_second or FALLBACK_BYTES_PER_SECOND
@@ -172,6 +211,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "PHONE: Extract saved ZIPs to get JPEGs. Keep both screens awake.",
         "If scanning stalls: sender Transfer settings -> 1465 bytes/frame, 24 fps.",
         "No photos are uploaded. QR is unencrypted; visible to other cameras.",
+        "After extracting on any PC: py -3 transfer_photos.py --verify <extracted folder> --manifest manifest.json",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (
@@ -195,10 +235,23 @@ def main():
     parser.add_argument("--batch-mib", type=int, default=32, help="Maximum ZIP size in MiB (1–32)")
     parser.add_argument("--batch-seconds", type=int, help="Target transfer time at the measured data rate")
     parser.add_argument("--bytes-per-second", type=int, help="Measured ZIP bytes per transfer second")
+    parser.add_argument("--verify", type=Path, metavar="FOLDER", help="Check extracted photos in FOLDER against --manifest")
+    parser.add_argument("--manifest", type=Path, help="manifest.json for --verify (default: FOLDER/manifest.json)")
     parser.add_argument("--no-open", action="store_true", help="Prepare files without opening a browser")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
     print("QR Photo Transfer " + VERSION, flush=True)
+    if args.verify:
+        try:
+            checked, missing, mismatched = verify(args.verify, args.manifest)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.exit(1, "Cannot verify: %s\n" % error)
+        for name in missing:
+            print("MISSING " + name)
+        for name in mismatched:
+            print("MISMATCH " + name)
+        print("%d OK; %d missing; %d mismatched" % (checked, len(missing), len(mismatched)))
+        raise SystemExit(bool(missing or mismatched))
     try:
         if args.folder is None:
             entered = input("Image folder: ").strip().strip('"')
