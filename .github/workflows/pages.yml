@@ -12,8 +12,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  test:
     if: github.ref == 'refs/heads/portfolio'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+      - run: python3 tools/build_receiver.py _site
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: _site
+
+  deploy:
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -23,12 +41,13 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/configure-pages@v5
-      - run: python3 tools/build_receiver.py _site
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: _site
       - name: Deploy pinned receiver
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+      - name: Check published receiver
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          for path in decimen/setup-v0.5.3.html decimen/v0.5.3/receive/ decimen/calibration-v1.zip; do
+            curl -fsSL --retry 5 --retry-all-errors --max-time 15 "${PAGE_URL%/}/$path" >/dev/null || exit 1
+          done

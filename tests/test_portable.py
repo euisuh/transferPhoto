@@ -38,7 +38,8 @@ class PortableTests(unittest.TestCase):
         shutil.copyfile(photo, nested / "do-not-send.png")
         output = self.root / "prepared"
         result = subprocess.run([sys.executable, "-I", "-S", str(script), str(source),
-                                 "--output", str(output), "--no-open"], cwd=self.root,
+                                 "--output", str(output), "--no-open", "--batch-mib", "1",
+                                 "--bytes-per-second", "30000", "--batch-seconds", "30"], cwd=self.root,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("QR Photo Transfer " + portable.VERSION, result.stdout)
@@ -46,6 +47,7 @@ class PortableTests(unittest.TestCase):
         archives = list(output.glob("*.zip"))
         self.assertEqual(len(archives), 1)
         self.assertLessEqual(archives[0].stat().st_size, portable.BATCH_BYTES)
+        self.assertLessEqual(archives[0].stat().st_size, 900_000)
         with zipfile.ZipFile(archives[0]) as archive:
             self.assertIsNone(archive.testzip())
             self.assertEqual(archive.namelist(), ["여행 photo.png.jpg"])
@@ -102,6 +104,76 @@ class PortableTests(unittest.TestCase):
         output = self.root / "output"
         with self.assertRaisesRegex(ValueError, "FFmpeg not found"):
             portable.prepare(self.root, output, ffmpeg="ffmpeg-does-not-exist-for-test")
+        self.assertFalse(output.exists())
+
+    def test_old_ffmpeg_refuses_heif_before_creating_output(self):
+        shutil.copyfile(ROOT / "tests" / "fixtures" / "tiled.heic", self.root / "misnamed.jpg")
+        output = self.root / "output"
+        with patch.object(portable, "find_ffmpeg", return_value="test-old-ffmpeg"), \
+             patch.object(portable.subprocess, "check_output", return_value=b"ffmpeg version 7.1.3-static\n"):
+            with self.assertRaisesRegex(ValueError, "FFmpeg 8.1"):
+                portable.prepare(self.root, output)
+        self.assertFalse(output.exists())
+
+    def test_old_ffmpeg_still_processes_other_photos_in_mixed_folder(self):
+        shutil.copyfile(ROOT / "tests" / "fixtures" / "tiled.heic", self.root / "misnamed.jpg")
+        photo = self.root / "good.heic"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64",
+                        "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", str(photo)],
+                       check=True, capture_output=True)
+        with patch.object(portable, "require_heif_ffmpeg", side_effect=ValueError("Requires FFmpeg 8.1")):
+            _, archives, failures = portable.prepare(self.root, self.root / "output")
+        self.assertEqual(failures, ["misnamed.jpg: Requires FFmpeg 8.1"])
+        with zipfile.ZipFile(archives[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["good.heic.jpg"])
+
+    def test_inaccessible_photo_is_reported_alongside_saved_zip(self):
+        blocked = self.root.resolve() / "blocked.jpg"
+        blocked.touch()
+        (self.root / "good.jpg").touch()
+        original_lstat = Path.lstat
+
+        def lstat(path):
+            if path == blocked:
+                raise PermissionError("inspection blocked")
+            return original_lstat(path)
+
+        def compress(source, destination, *args):
+            destination.parent.mkdir()
+            return destination.write_bytes(b"jpeg")
+
+        output = self.root / "output"
+        with patch.object(Path, "lstat", lstat), patch.object(portable, "compress", compress):
+            _, archives, failures = portable.prepare(self.root, output)
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(failures, ["blocked.jpg: inspection blocked"])
+        self.assertEqual((output / "errors.txt").read_text(), failures[0])
+
+    def test_measured_rate_controls_zip_sizes_and_estimates(self):
+        for name in ("a.jpg", "b.jpg"):
+            (self.root / name).touch()
+        output = self.root / "output"
+
+        def compress(source, destination, edge, quality, max_bytes, ffmpeg):
+            self.assertLess(max_bytes, 1024)
+            destination.parent.mkdir(exist_ok=True)
+            return destination.write_bytes(b"x" * 600)
+
+        with patch.object(portable, "compress", compress):
+            _, archives, failures = portable.prepare(self.root, output, batch_seconds=2, bytes_per_second=512)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(archives), 2)
+        self.assertTrue(all(archive.stat().st_size <= 1024 for archive in archives))
+        steps = (output / "TRANSFER-STEPS.txt").read_text()
+        self.assertIn("estimates at 512 bytes/sec", steps)
+        self.assertEqual(steps.count("(~2 s)"), 2)
+
+    def test_invalid_time_budget_fails_before_creating_output(self):
+        output = self.root / "output"
+        with self.assertRaisesRegex(ValueError, "requires positive seconds"):
+            portable.prepare(self.root, output, batch_seconds=2)
+        with self.assertRaisesRegex(ValueError, "at least 1024 bytes"):
+            portable.prepare(self.root, output, batch_seconds=2, bytes_per_second=5)
         self.assertFalse(output.exists())
 
     def test_sender_has_no_external_script_or_stylesheet_assets(self):

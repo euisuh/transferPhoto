@@ -37,6 +37,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          curl -fsSL --max-time 15 https://euisuh.github.io/transferPhoto/decimen/setup-v0.5.3.html >/dev/null
+          curl -fsSL --max-time 15 https://euisuh.github.io/transferPhoto/decimen/v0.5.3/receive/ >/dev/null
           python3 tools/build_portable.py
           git diff --exit-code
           python3 tools/build_portable.py --version "$RELEASE_TAG"
