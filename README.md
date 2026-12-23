@@ -1,41 +1,64 @@
-> Retired project. Source retained for portfolio reference; no active deployment.
-
 # QR Photo Transfer
 
 [![ci](https://github.com/euisuh/transferPhoto/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/transferPhoto/actions/workflows/ci.yml)
 
-Primary setup: one standard-library Python script on an offline Windows PC with FFmpeg → compressed JPEG ZIP batches → bundled Decimen animated QR sender → Android Chrome receiver. Implementation: [`transfer_photos.py`](transfer_photos.py), readable template [`portable_sender.py.in`](portable_sender.py.in), [Decimen v0.5.3](https://github.com/bashalarmistalt/decimen-optical-transfer/releases/tag/v0.5.3).
+**Status:** The original prototype is retired. The portable Windows sender is maintained through Releases.
 
-## Windows: copy one file
+Move photos from an offline Windows PC to Android using animated QR codes.
 
-Copy only **[`transfer_photos.py`](transfer_photos.py)** to the internal PC. It includes the official, unmodified Decimen sender and its license notices. No pip, npm, internet, or additional Python files are needed there. Requirements: Python 3.8+, FFmpeg on PATH, modern Chrome or Edge. Bundle verification: [`tools/build_portable.py`](tools/build_portable.py), [`tests/test_portable.py`](tests/test_portable.py).
+![Animated QR demo from the original prototype](docs/demo.gif)
+
+## Quick start
+
+1. Download and verify the portable sender from [Releases](https://github.com/euisuh/transferPhoto/releases).
+2. On Android Chrome, follow the [receiver setup](https://euisuh.github.io/transferPhoto/decimen/setup-v0.5.3.html) and confirm it reopens offline.
+3. On Windows, run `py -3 -I -S transfer_photos.py "C:\Photos"`. Select a generated ZIP in the sender, then scan and save it on the phone.
+
+![QR code for the Android receiver setup](docs/receiver-qr.png)
+
+## How it works
+
+`Photo folder → FFmpeg JPEGs → ZIP batches → Decimen v0.5.3 QR stream → Android Chrome`
+
+## Windows sender
+
+Download `transfer_photos.py` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/euisuh/transferPhoto/releases). In PowerShell, run `Get-FileHash .\transfer_photos.py -Algorithm SHA256` and compare the hash with the corresponding line in `SHA256SUMS.txt`. If a file filter blocks `.py`, verify the identical `transfer_photos.txt` asset, then rename it to `transfer_photos.py`.
+
+Copy only the verified script to the internal PC. It includes the unmodified Decimen sender and its license notices. Requirements are Python 3.8+, FFmpeg in an absolute PATH directory, and modern Chrome or Edge. [Bundle builder](tools/build_portable.py).
 
 Run from Command Prompt or PowerShell:
 
 ```powershell
-py -3 transfer_photos.py "C:\Photos"
+py -3 -I -S transfer_photos.py "C:\Photos"
 ```
 
-If the `py` launcher is unavailable, use `python transfer_photos.py "C:\Photos"`. If FFmpeg is not on PATH:
+If the `py` launcher is unavailable, use `python -I -S transfer_photos.py "C:\Photos"`. If FFmpeg is not on PATH:
 
 ```powershell
-py -3 transfer_photos.py "C:\Photos" --ffmpeg "C:\ffmpeg\bin\ffmpeg.exe"
+py -3 -I -S transfer_photos.py "C:\Photos" --ffmpeg "C:\ffmpeg\bin\ffmpeg.exe"
 ```
 
 1. Script reads only that folder's images, compresses them to JPEG, then packs ZIP batches of at most 32 MiB. Every JPEG is strictly below 10,000,000 bytes; default long edge is 2,048 pixels, FFmpeg quality 3. Originals are untouched. A new `qr-photos-…` folder is created beside the source; output and failures are printed. Source: [`portable_sender.py.in`](portable_sender.py.in), [`compress.py`](compress.py).
 2. Sender opens in the default browser. Use Chrome/Edge; manually open the generated `sender.html` there if your default is another browser. Click **Select file**, choose the first generated `photos-001.zip`. Its QR stream starts. Click the QR for fullscreen. Source: [Decimen sending instructions](https://github.com/bashalarmistalt/decimen-optical-transfer/blob/v0.5.3/docs/user/sending.md).
-3. Before entering the offline environment, on Android Chrome open **[decimen.app/receive](https://decimen.app/receive/)**, let it finish loading, and install/cache it. Test reopening it with airplane mode enabled and Wi-Fi off. The phone needs the web app's HTTPS origin; opening a downloaded receiver HTML directly on Android does not grant camera access. Source: [Decimen offline instructions](https://github.com/bashalarmistalt/decimen-optical-transfer/blob/v0.5.3/docs/user/install-and-offline.md).
+3. Before entering the offline environment, on Android Chrome open the [pinned v0.5.3 receiver](https://euisuh.github.io/transferPhoto/decimen/v0.5.3/receive/), let it finish loading, and install/cache it. Test reopening it with airplane mode enabled and Wi-Fi off. The phone needs the web app's HTTPS origin; opening a downloaded receiver HTML directly on Android does not grant camera access. Source: [Decimen offline instructions](https://github.com/bashalarmistalt/decimen-optical-transfer/blob/v0.5.3/docs/user/install-and-offline.md).
 4. On the phone, **Start camera** → point at the computer QR → wait for verification → **Save**. Then select the next ZIP on the PC. Extract the saved ZIPs on Android to get the JPEGs. No network connection between devices is used. Source: [Decimen quick start](https://github.com/bashalarmistalt/decimen-optical-transfer/blob/v0.5.3/docs/user/quick-start.md), archive contents verified in [`tests/test_portable.py`](tests/test_portable.py).
 
 Keep both screens awake. If decoding stalls, start with **Transfer settings → 1 code, 1,465 bytes/frame, 24 fps**. Source: [Decimen sending instructions](https://github.com/bashalarmistalt/decimen-optical-transfer/blob/v0.5.3/docs/user/sending.md).
 
-For smaller files, use `--edge 1280 --quality 5`; visually check a sample before processing the entire folder. `--output "C:\QRTransfer"` selects a new output folder; existing folders are refused. Failures produce `errors.txt` and a nonzero exit status, while successfully compressed images remain available. Source: [`portable_sender.py.in`](portable_sender.py.in).
+For smaller files, use `--edge 1280 --quality 5` and visually check a sample before processing the folder. Use `--output "C:\QRTransfer"` when the source drive is read-only or the default output location is unwritable. The output folder must be new. Pass `--no-open` to prepare files without opening the browser. Individual photo failures produce `errors.txt` and a nonzero exit status. [Portable sender source](portable_sender.py.in).
 
-**Verified here:** generated script copied alone to an isolated directory, executed with `python -I -S`, compressed images, preserved originals, produced valid ZIPs, extracted the byte-identical release sender, and preserved license notices. Browser smoke check displayed a QR stream from the extracted sender. **Not verified:** execution on Windows or a physical Android camera transfer. Evidence: [`tests/test_portable.py`](tests/test_portable.py), session observations recorded in `HANDOFF-codex-2.md` (file no longer in the repository).
+CI runs the portable script on Windows with Python 3.8 and 3.12. The isolated-script test checks original bytes, ZIP membership and CRCs, and bundled sender provenance. Chromium also scans QR pixels from the bundled sender through a fake camera and saves the byte-identical ZIP with the receiver offline. Physical Android camera transfer remains unverified. [CI](.github/workflows/ci.yml) · [Portable tests](tests/test_portable.py).
 
-Developer rebuild (not needed internally): `python3 tools/build_portable.py`. It reuses the shared compressor and the checksum-verified vendored release. [`vendor provenance`](vendor/decimen/README.md).
+Run `python3 tools/build_portable.py` to regenerate both portable assets with version `dev`. Releases embed their tag. Run the script with `--version` to identify the build. CI checks that both match the committed artifacts. Version tags trigger the release workflow, which repeats those checks and publishes the assets with SHA-256 checksums. [Release workflow](.github/workflows/release.yml) · [Vendor provenance](vendor/decimen/README.md).
 
-## Prefer an existing transport for the phone experiment
+### Receiver provenance
+
+The Pages workflow checks the upstream v0.5.3 site ZIP against the vendored SHA-256 before unpacking it under a versioned path. That check covers the upstream bytes at build time. During initial provisioning, the phone trusts HTTPS and this repository's GitHub Pages deployment. Use the versioned receiver URL above when provisioning from the portable sender. The sender's built-in share dialog is part of the unmodified upstream bundle and links to upstream's live site. [Corresponding source](https://github.com/bashalarmistalt/decimen-optical-transfer/tree/v0.5.3) · [Pages workflow](.github/workflows/pages.yml).
+
+<details>
+<summary>Developer prototype and verification commands</summary>
+
+## Related optical transports
 
 The Windows package above uses **[Decimen Optical Transfer](https://github.com/bashalarmistalt/decimen-optical-transfer)**. Its documented browser app supports Android, offline use after initial loading, files up to 64 MB, fountain coding for dropped frames, and SHA-256 verification. These are upstream documentation claims, not a physical-phone test performed here.
 
@@ -59,7 +82,7 @@ For a faster QR experiment:
 python3 compress.py /path/to/photos /path/to/qr-small --edge 1280 --quality 5 --max-bytes 500000
 ```
 
-Lossy compression cannot promise that only invisible detail disappears. Compare a representative output with its original on your phone, including text and faces, before processing the whole collection. HEIC/HEIF/AVIF decoding depends on your FFmpeg build; failures are printed and produce a nonzero exit status. Animated inputs yield the first frame. The compressor converts every supported input to JPEG, including transparency. Implementation: [`compress.py`](compress.py).
+Compare a representative compressed photo with its original on your phone before processing the collection. HEIC/HEIF/AVIF decoding depends on your FFmpeg build. FFmpeg uses an image and still-image-container demuxer allowlist, the local file protocol, a 100-megapixel input limit, and a 60-second timeout per encoding attempt. Animated inputs yield the first frame. [Compressor](compress.py) · [FFmpeg format options](https://ffmpeg.org/ffmpeg-formats.html#Format-Options).
 
 ## Open computer sender
 
@@ -105,7 +128,7 @@ Open `https://COMPUTER-LAN-IP:8443/#receive` on the phone; the certificate must 
 ## Transfer limits
 
 - Default 700 image bytes per QR frame, 3 frames/sec, medium QR error correction. Theoretical payload rate: 2,100 bytes/sec. At perfect capture, a 100 KB JPEG takes about 48 seconds; 500 KB about 4 minutes; 10 MB about 80 minutes. Actual camera throughput must be measured and can be slower. Parameters: [`web/protocol.js`](web/protocol.js), [`web/app.js`](web/app.js). Standard QR maximum binary capacity is only 2,953 bytes: [DENSO WAVE](https://www.denso-wave.com/en/adcd/info/detail__220525.html).
-- Frames repeat; duplicates and arbitrary order are accepted. Missing frames arrive in later loops. Full-image SHA-256 must match before a download appears. State remains in memory; reloading or closing the page loses partial progress. Source: [`web/protocol.js`](web/protocol.js).
+- Frames repeat; duplicates and arbitrary order are accepted. Missing frames arrive in later loops. The receiver verifies the SHA-256, decodes the JPEG, and checks dimensions before enabling a `.jpg` download. Reloading or closing the page loses partial progress. [Protocol](web/protocol.js) · [Browser receiver](web/app.js).
 - Nested paths survive compression and appear on the sender/receiver. Android downloads save one JPEG basename at a time; browser downloads do not recreate folder trees. Source: [`web/app.js`](web/app.js).
 - Only JPEG transfers, files strictly below 10 MB, relative paths at most 256 UTF-8 bytes. QR frames are unencrypted; anyone recording them can reconstruct the image. SHA-256 detects corruption, not sender identity. Source: [`web/protocol.js`](web/protocol.js).
 - `shortcut: repeated chunks instead of fountain codes, upgrade if measured camera throughput makes transfers impractical`.
@@ -115,12 +138,22 @@ Open `https://COMPUTER-LAN-IP:8443/#receive` on the phone; the certificate must 
 ```sh
 npm test
 npm run build
+npx playwright-core install chromium
+npm run test:browser
 ```
 
 Tests exercise an actual FFmpeg JPEG encoded into rendered QR pixels, decoded by jsQR, then reconstructed byte for byte. They also cover missing frames, duplicate frames, ordering, checksum failure, unsafe metadata, compression size/dimension bounds, preservation of originals, existing-output refusal, and corrupt inputs. Sources: [`tests/protocol.test.js`](tests/protocol.test.js), [`tests/test_compress.py`](tests/test_compress.py).
 
+The browser test plays a generated QR video into Chromium's fake camera and compares the downloaded JPEG byte for byte. It also verifies that malformed JPEG data never enables Save. Use `CHROME_CHANNEL=chrome npm run test:browser` to use installed Google Chrome. [Browser test](tests/browser.e2e.js).
+
+## Optical-transfer benchmark
+
+After building and installing Chromium as above, run `npm run benchmark`. It reports successful byte-identical downloads out of three trials per profile and aggregate JPEG bytes per second across successful runs. The timer includes camera startup and ends when Save appears. Profiles vary sender and camera frame rates, QR error correction, horizontal blur and simulated interference bands. The degraded profiles drop every third sender slot during the first loop to measure recovery. The fixture uses 700-byte chunks and a synthetic JPEG. Results characterize the local browser pipeline with generated camera input. [Benchmark](tools/bench.js).
+
 QR libraries: [node-qrcode](https://github.com/soldair/node-qrcode), [jsQR](https://github.com/cozmo/jsQR). Bundled locally; no CDN needed during transfer.
+
+</details>
 
 ## License
 
-Original code in this repository is MIT licensed ([LICENSE](LICENSE)). The bundled Decimen sender under `vendor/decimen/` (and the copy embedded in the generated `transfer_photos.py`) is a separate project under AGPL-3.0; see `vendor/decimen/LICENSE` and `vendor/decimen/NOTICE`.
+Original code in this repository is MIT licensed ([LICENSE](LICENSE)). The bundled Decimen sender and receiver site under `vendor/decimen/` (and the copy embedded in the generated `transfer_photos.py`) is a separate project under AGPL-3.0; see `vendor/decimen/LICENSE` and `vendor/decimen/NOTICE`.

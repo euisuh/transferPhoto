@@ -1,12 +1,14 @@
 import hashlib
 from html.parser import HTMLParser
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,6 +41,7 @@ class PortableTests(unittest.TestCase):
                                  "--output", str(output), "--no-open"], cwd=self.root,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("QR Photo Transfer " + portable.VERSION, result.stdout)
         self.assertEqual(photo.read_bytes(), original)
         archives = list(output.glob("*.zip"))
         self.assertEqual(len(archives), 1)
@@ -51,11 +54,26 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256((output / "sender.html").read_bytes()).hexdigest(), portable.SENDER_SHA256)
         self.assertTrue((output / "LICENSE.decimen").is_file())
         self.assertTrue((output / "NOTICE.decimen").is_file())
-        self.assertIn("decimen.app/receive/", (output / "TRANSFER-STEPS.txt").read_text())
+        self.assertIn("https://euisuh.github.io/transferPhoto/decimen/v0.5.3/receive/", (output / "TRANSFER-STEPS.txt").read_text())
         result = subprocess.run([sys.executable, "-I", "-S", str(script), str(source),
                                  "--output", str(output), "--no-open"], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(photo.read_bytes(), original)
+
+    def test_version_requires_no_input(self):
+        result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), "--version"],
+                                check=True, capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), portable.VERSION)
+
+    @unittest.skipIf(os.name == "nt", "Windows uses non-overwriting rename")
+    def test_zip_can_publish_without_hard_links(self):
+        photo = self.root / "photo.jpg"
+        photo.write_bytes(b"photo")
+        with patch.object(portable.os, "link", side_effect=PermissionError) as link:
+            [archive] = portable.make_batches([photo], self.root)
+        link.assert_called_once()
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(bundle.read(photo.name), b"photo")
 
     def test_batches_split_at_actual_size_including_unicode_zip_headers(self):
         photos = []
@@ -96,8 +114,39 @@ class PortableTests(unittest.TestCase):
                 if tag == "link" and values.get("rel") == "stylesheet":
                     external.append(values.get("href"))
         portable.unpack_sender(self.root)
-        Assets().feed((self.root / "sender.html").read_text())
+        Assets().feed((self.root / "sender.html").read_text(encoding="utf-8"))
         self.assertEqual(external, [])
+
+    def test_relative_path_entries_are_ignored(self):
+        executable = self.root / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        executable.touch()
+        executable.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": os.pathsep.join(["", ".", "relative"])}):
+            self.assertIsNone(portable.find_ffmpeg("ffmpeg"))
+            self.assertEqual(portable.find_ffmpeg(str(executable)), str(executable.resolve()))
+        with patch.dict(os.environ, {"PATH": str(self.root)}):
+            self.assertEqual(portable.find_ffmpeg("ffmpeg"), str(executable.resolve()))
+
+    def test_inaccessible_default_output_explains_output_flag(self):
+        (self.root / "photo.jpg").touch()
+        with patch.object(portable.tempfile, "mkdtemp", side_effect=PermissionError):
+            with self.assertRaisesRegex(ValueError, "Pass --output"):
+                portable.prepare(self.root)
+
+    def test_interrupted_zip_is_never_published_and_can_be_retried(self):
+        photo = self.root / "photo.jpg"
+        photo.write_bytes(b"photo")
+        output = self.root / "batches"
+        output.mkdir()
+        with patch.object(zipfile.ZipFile, "write", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                portable.make_batches([photo], output)
+        self.assertEqual(list(output.iterdir()), [])
+        [archive] = portable.make_batches([photo], output)
+        with self.assertRaises(FileExistsError):
+            portable.make_batches([photo], output)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(bundle.read("photo.jpg"), b"photo")
 
 
 if __name__ == "__main__":

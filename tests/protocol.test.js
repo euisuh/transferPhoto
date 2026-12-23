@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
-import { CHUNK_BYTES, createTransfer, frame, Receiver } from '../web/protocol.js';
+import { CHUNK_BYTES, createTransfer, digest, frame, Receiver } from '../web/protocol.js';
 
 const result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x120', '-frames:v', '1', '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1']);
 assert.equal(result.status, 0, result.stderr.toString());
@@ -81,4 +81,13 @@ test('maximum permitted Unicode path fits QR and decodes', async () => {
   const transfer = await createTransfer(jpeg, `${'여'.repeat(83)}.jpg`);
   assert.equal(scanQR(frame(transfer, 0)), frame(transfer, 0));
   assert.equal(Buffer.from(JSON.parse(frame(transfer, 0))[6], 'base64').length, CHUNK_BYTES);
+});
+
+test('receiver rejects non-JPEG names and signature-only payloads', async () => {
+  const bytes = Uint8Array.of(0xff, 0xd8, 0xff);
+  const hash = await digest(bytes);
+  const receiver = new Receiver();
+  assert.throws(() => receiver.accept(frame({ bytes, hash, name: 'photo.html', count: 1 }, 0)), /Invalid QR/);
+  assert.equal(receiver.accept(frame({ bytes, hash, name: 'photo.jpg', count: 1 }, 0)), true);
+  await assert.rejects(receiver.finish(), /not JPEG/);
 });
