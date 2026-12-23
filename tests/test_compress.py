@@ -9,7 +9,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compress import compress, compress_tree, publish_file
+from compress import compress, compress_tree, publish_file, require_heif_ffmpeg
+
+
+HEIC_FIXTURE = Path(__file__).parent / "fixtures" / "tiled.heic"
 
 
 class CompressionTests(unittest.TestCase):
@@ -56,6 +59,62 @@ class CompressionTests(unittest.TestCase):
         self.assertIn("FAILED", output.getvalue())
         self.assertFalse((self.output / "nested" / "photo.png.jpg").exists())
 
+    def test_inaccessible_photo_is_reported(self):
+        with patch.object(Path, "lstat", side_effect=PermissionError("inspection blocked")):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(compress_tree(self.source, self.output), [Path("nested/photo.png")])
+        self.assertIn("inspection blocked", output.getvalue())
+
+    def test_heic_grid_is_assembled_or_rejected_by_older_ffmpeg(self):
+        destination = self.output / "tiled.jpg"
+        misnamed = self.source / "misnamed.jpg"
+        misnamed.write_bytes(HEIC_FIXTURE.read_bytes())
+        try:
+            require_heif_ffmpeg("ffmpeg")
+        except ValueError:
+            if os.environ.get("REQUIRE_HEIF_ASSEMBLY") == "1":
+                raise
+            for source in (HEIC_FIXTURE, misnamed):
+                with self.assertRaisesRegex(ValueError, "FFmpeg 8.1"):
+                    compress(source, destination)
+            self.assertFalse(destination.exists())
+            return
+        for source in (HEIC_FIXTURE, misnamed):
+            destination = self.output / (source.name + ".jpg")
+            compress(source, destination)
+            dimensions = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "json", str(destination),
+            ]))["streams"][0]
+            self.assertEqual(dimensions, {"width": 1024, "height": 512})
+        oversized = self.output / "over-limit.jpg"
+        with patch("compress.MAX_PIXELS", 300_000), patch("compress.subprocess.run", wraps=subprocess.run) as calls:
+            with self.assertRaisesRegex(ValueError, "grid exceeds pixel limit"):
+                compress(misnamed, oversized)
+            self.assertEqual(calls.call_count, 1)
+            self.assertIn("-nofind_stream_info", calls.call_args.args[0])
+        self.assertFalse(oversized.exists())
+
+    def test_compression_retries_through_minimum_edge(self):
+        destination = self.output / "small.jpg"
+
+        def encode(command, **kwargs):
+            scale = command[command.index("-filter_complex") + 1]
+            size = 349 if "min(16,iw)" in scale else 350
+            Path(command[-1]).write_bytes(b"x" * size)
+
+        with patch("compress.subprocess.run", side_effect=encode):
+            self.assertEqual(compress(self.photo, destination, edge=32768, max_bytes=350), 349)
+
+    def test_nightly_version_uses_libavformat(self):
+        for name, version in (("recent", b"62. 12.100"), ("old", b"62. 3.100")):
+            with patch("compress.subprocess.check_output",
+                       return_value=b"ffmpeg version N-123-test\nlibavformat " + version):
+                if name == "recent":
+                    require_heif_ffmpeg(name)
+                else:
+                    with self.assertRaisesRegex(ValueError, "FFmpeg 8.1"):
+                        require_heif_ffmpeg(name)
+
     @unittest.skipIf(os.name == "nt", "Windows uses non-overwriting rename")
     def test_non_windows_copy_fallback_never_overwrites_and_cleans_up(self):
         destination = self.output / "photo.jpg"
@@ -96,8 +155,12 @@ class CompressionTests(unittest.TestCase):
 
     def test_scan_error_is_reported_alongside_success(self):
         blocked = self.source / "blocked"
+        real_walk = os.walk
 
-        def walk(folder, onerror):
+        def walk(folder, onerror, **kwargs):
+            if kwargs:
+                yield from real_walk(folder, onerror=onerror, **kwargs)
+                return
             self.assertEqual(folder, self.source.resolve())
             onerror(PermissionError(13, "Permission denied", str(blocked.resolve())))
             yield str(self.photo.parent.resolve()), [], [self.photo.name]

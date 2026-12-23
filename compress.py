@@ -1,15 +1,86 @@
 #!/usr/bin/env python3
 """Compress a photo tree into a separate tree without modifying originals."""
 import argparse
+from functools import lru_cache
+import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".heic", ".heif", ".avif"}
 MAX_BYTES = 10_000_000
-IMAGE_DEMUXERS = "jpeg_pipe,png_pipe,apng,webp_pipe,webp,tiff_pipe,bmp_pipe,mov,heif"
+IMAGE_DEMUXERS = "jpeg_pipe,png_pipe,apng,webp_pipe,webp,tiff_pipe,bmp_pipe"
+HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
+               b"mif1", b"msf1", b"mif2", b"miaf", b"avif", b"avis"}
+MAX_PIXELS = 100_000_000
+
+
+def is_photo(path):
+    return path.suffix.lower() in EXTENSIONS and stat.S_ISREG(path.lstat().st_mode)
+
+
+@lru_cache(maxsize=4)
+def require_heif_ffmpeg(ffmpeg):
+    try:
+        version = subprocess.check_output([ffmpeg, "-version"], timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Could not check FFmpeg version. HEIC/HEIF requires FFmpeg 8.1 or newer.") from error
+    match = re.match(rb"ffmpeg version (?:n)?(\d+)\.(\d+)", version)
+    if match:
+        if tuple(map(int, match.groups())) >= (8, 1):
+            return
+    else:
+        library = re.search(rb"^libavformat\s+(\d+)\s*\.\s*(\d+)", version, re.MULTILINE)
+        if library and tuple(map(int, library.groups())) >= (62, 12):
+            return
+    raise ValueError("HEIC/HEIF and AVIF require FFmpeg 8.1 or newer to assemble tiled photos.")
+
+
+def is_heif(source):
+    with source.open("rb") as image:
+        header = image.read(8)
+        if header[4:] != b"ftyp":
+            return False
+        size = int.from_bytes(header[:4], "big")
+        header_size = 8
+        if size == 1:
+            size = int.from_bytes(image.read(8), "big")
+            header_size = 16
+        # shortcut: cap ftyp at 64 KiB, revisit if real camera files exceed it.
+        if not header_size + 8 <= size <= 65536:
+            return False
+        brands = image.read(size - header_size)
+    return brands[:4] in HEIF_BRANDS or any(
+        brands[offset:offset + 4] in HEIF_BRANDS for offset in range(8, len(brands), 4)
+    )
+
+
+def check_heif_grid(source, ffmpeg):
+    executable = shutil.which(ffmpeg)
+    if executable is None:
+        raise ValueError("FFmpeg was not found")
+    executable = Path(executable).resolve()
+    ffprobe = executable.with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    try:
+        metadata = subprocess.check_output([
+            str(ffprobe), "-v", "error", "-nofind_stream_info",
+            "-format_whitelist", "mov,heif", "-protocol_whitelist", "file",
+            "-show_entries", "stream_group=type:stream_group_component=coded_width,coded_height,width,height",
+            "-of", "json", str(source),
+        ], stderr=subprocess.PIPE, timeout=10)
+        for group in json.loads(metadata).get("stream_groups", []):
+            if group["type"] != "Tile Grid":
+                continue
+            grid, = group["components"]
+            dimensions = (grid["coded_width"], grid["coded_height"], grid["width"], grid["height"])
+            if min(dimensions) < 1 or max(dimensions[0] * dimensions[1], dimensions[2] * dimensions[3]) > MAX_PIXELS:
+                raise ValueError(f"HEIF grid exceeds pixel limit ({MAX_PIXELS:,}) or has invalid dimensions")
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, json.JSONDecodeError) as error:
+        raise ValueError("Could not inspect HEIF grid. Use the ffprobe supplied alongside FFmpeg.") from error
 
 
 def publish_file(candidate, destination, allow_copy=False):
@@ -35,23 +106,29 @@ def publish_file(candidate, destination, allow_copy=False):
 
 
 def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffmpeg="ffmpeg"):
+    source = source.resolve()
+    heif = is_heif(source)
+    if heif:
+        require_heif_ffmpeg(ffmpeg)
+        check_heif_grid(source, ffmpeg)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
-    source = source.resolve()
     with source.open("rb") as image:
         # FFmpeg can prefer the sequence demuxer for otherwise valid JPEGs.
         input_format = ["-f", "jpeg_pipe"] if image.read(2) == b"\xff\xd8" else []
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         candidate = Path(temporary) / "photo.jpg"
-        for _ in range(20):
+        while True:
             scale = f"scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease"
             try:
                 subprocess.run([
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-y",
-                    "-format_whitelist", IMAGE_DEMUXERS, "-protocol_whitelist", "file",
-                    "-max_pixels", "100000000", "-err_detect", "explode", *input_format, "-i", str(source),
-                    "-frames:v", "1", "-vf", scale, "-map_metadata", "-1",
+                    "-format_whitelist", "mov,heif" if heif else IMAGE_DEMUXERS, "-protocol_whitelist", "file",
+                    "-max_pixels", str(MAX_PIXELS), "-err_detect", "explode", *input_format, "-i", str(source),
+                    "-frames:v", "1",
+                    # FFmpeg feeds assembled HEIF grids from an internal complex filtergraph.
+                    "-filter_complex", scale, "-map_metadata", "-1",
                     "-c:v", "mjpeg", "-q:v", str(quality),
                     "-pix_fmt", "yuvj420p", "-update", "1", str(candidate),
                 ], check=True, capture_output=True, timeout=60)
@@ -60,6 +137,8 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
             if candidate.stat().st_size < max_bytes:
                 publish_file(candidate, destination, allow_copy=True)
                 return destination.stat().st_size
+            if edge <= 16:
+                break
             edge = max(16, int(edge * 0.8))
         raise ValueError(f"Cannot compress below {max_bytes} bytes: {source}")
 
@@ -82,11 +161,11 @@ def compress_tree(source, output, edge=2048, quality=3, max_bytes=MAX_BYTES):
               for folder, _, names in os.walk(source, onerror=scan_error)
               for name in names)
     for photo in sorted(photos):
-        if photo.is_symlink() or not photo.is_file() or photo.suffix.lower() not in EXTENSIONS:
-            continue
         relative = photo.relative_to(source)
         destination = output / relative.parent / (relative.name + ".jpg")
         try:
+            if not is_photo(photo):
+                continue
             size = compress(photo, destination, edge, quality, max_bytes)
             count += 1
             print(f"{relative}: {photo.stat().st_size:,} -> {size:,} bytes")
