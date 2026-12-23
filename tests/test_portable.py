@@ -79,7 +79,8 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(bundle.read(photo.name), b"photo")
 
     def test_overlong_filename_fails_fast_and_manifest_lists_hashes(self):
-        long_name = self.root / (("여" * 200) + ".jpg")
+        # Keep the filename within Linux's 255-byte limit while its ZIP headers exceed the batch limit.
+        long_name = self.root / (("여" * 80) + ".jpg")
         good = self.root / "good.jpg"
         long_name.touch()
         good.touch()
@@ -91,8 +92,8 @@ class PortableTests(unittest.TestCase):
             destination.parent.mkdir(exist_ok=True)
             return destination.write_bytes(b"jpeg")
 
-        with patch.object(portable, "compress", compress):
-            _, archives, failures = portable.prepare(self.root, output, batch_seconds=1, bytes_per_second=1100)
+        with patch.object(portable, "compress", compress), patch.object(portable, "MIB", 550):
+            _, archives, failures = portable.prepare(self.root, output, batch_mib=1)
         self.assertEqual(calls, ["good.jpg"])
         self.assertIn("filename too long for batch limit", failures[0])
         manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
