@@ -70,7 +70,8 @@ def make_batches(photos, output, limit=BATCH_BYTES):
         archive = output / ("photos-%03d.zip" % index)
         with tempfile.TemporaryDirectory(dir=output) as temporary:
             candidate = Path(temporary) / archive.name
-            with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED) as bundle:
+            with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED,
+                                 strict_timestamps=False) as bundle:  # pre-1980 EXIF dates clamp in the ZIP only
                 for photo in batch:
                     bundle.write(photo, arcname=photo.name)
             if candidate.stat().st_size > limit:
@@ -187,6 +188,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "PHONE: Extract saved ZIPs to get JPEGs. Keep both screens awake.",
         "If scanning stalls: sender Transfer settings -> 1465 bytes/frame, 24 fps.",
         "No photos are uploaded. QR is unencrypted; visible to other cameras.",
+        "manifest.json lists every photo's SHA-256 (python3 -m json.tool manifest.json) to re-check extracted files.",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (

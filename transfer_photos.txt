@@ -36,6 +36,8 @@ HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"
 
 MAX_PIXELS = 100_000_000
 
+MAX_EXIF_SCAN = 64 * 1024 * 1024
+
 def is_photo(path):
     return path.suffix.lower() in EXTENSIONS and stat.S_ISREG(path.lstat().st_mode)
 
@@ -123,18 +125,47 @@ def tool(ffmpeg, name):
         raise ValueError("FFmpeg was not found")
     return str(Path(executable).resolve().with_name(name + (".exe" if os.name == "nt" else "")))
 
-def capture_time(source, ffmpeg):
-    """EXIF DateTimeOriginal as epoch seconds, else the file's mtime."""
+def tiff_date(tiff):
+    """DateTimeOriginal string from a TIFF/EXIF block (ExifIFD tag 0x9003), else None."""
+    end = {b"MM": ">", b"II": "<"}[tiff[:2]]
+    def ifd(offset, wanted):
+        for i in range(struct.unpack_from(end + "H", tiff, offset)[0]):
+            tag, kind, count, value = struct.unpack_from(end + "HHII", tiff, offset + 2 + 12 * i)
+            if tag == wanted:
+                return kind, count, value
+    pointer = ifd(struct.unpack_from(end + "I", tiff, 4)[0], 0x8769)
+    entry = pointer and ifd(pointer[2], 0x9003)
+    if not entry or entry[:2] != (2, 20):
+        return None
+    return tiff[entry[2]:entry[2] + 19].decode("ascii")
+
+def capture_time(source):
+    """EXIF DateTimeOriginal as epoch seconds, else the file's mtime.
+
+    Parsed in Python (no FFmpeg decode, so the demuxer allowlist and pixel limit are untouched).
+    JPEG: APP1 segment. HEIF: the Exif item, found by signature (FFmpeg does not expose it).
+    """
     try:
-        out = subprocess.check_output([
-            tool(ffmpeg, "ffprobe"), "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
-            "-show_frames", "-read_intervals", "%+#1", "-show_entries", "frame_tags",
-            "-of", "json", str(source)], stderr=subprocess.DEVNULL, timeout=10)
-        # FFmpeg 9 names it "ExifIFD/DateTimeOriginal", 8.x "DateTimeOriginal".
-        tag = next(v for k, v in json.loads(out)["frames"][0]["tags"].items() if k.endswith("DateTimeOriginal"))
-        return time.mktime(time.strptime(tag, "%Y:%m:%d %H:%M:%S"))
-    except (OSError, ValueError, OverflowError, KeyError, IndexError, StopIteration, subprocess.SubprocessError):
-        return source.stat().st_mtime
+        with source.open("rb") as image:
+            data = image.read(MAX_EXIF_SCAN)
+        tiff = None
+        if data[:2] == b"\xff\xd8":
+            i = 2
+            while data[i] == 0xff and data[i + 1] != 0xda:
+                length = struct.unpack_from(">H", data, i + 2)[0]
+                if data[i + 1] == 0xe1 and data[i + 4:i + 10] == b"Exif\0\0":
+                    tiff = data[i + 10:i + 2 + length]
+                    break
+                i += 2 + length
+        else:
+            found = [data.find(b"Exif\0\0" + order) for order in (b"MM\0*", b"II*\0")]
+            found = [n for n in found if n >= 0]
+            tiff = data[min(found) + 6:] if found else None
+        if tiff and (tag := tiff_date(tiff)):
+            return time.mktime(time.strptime(tag, "%Y:%m:%d %H:%M:%S"))
+    except (OSError, ValueError, OverflowError, KeyError, IndexError, struct.error):
+        pass
+    return source.stat().st_mtime
 
 def add_exif(jpeg, when):
     """Insert an EXIF block holding only Orientation=1 and DateTimeOriginal (no GPS or camera data)."""
@@ -167,7 +198,7 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
     if heif:
         require_heif_ffmpeg(ffmpeg)
         check_heif_grid(source, ffmpeg)
-    when = capture_time(source, ffmpeg)
+    when = capture_time(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
@@ -252,7 +283,8 @@ def make_batches(photos, output, limit=BATCH_BYTES):
         archive = output / ("photos-%03d.zip" % index)
         with tempfile.TemporaryDirectory(dir=output) as temporary:
             candidate = Path(temporary) / archive.name
-            with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED) as bundle:
+            with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED,
+                                 strict_timestamps=False) as bundle:  # pre-1980 EXIF dates clamp in the ZIP only
                 for photo in batch:
                     bundle.write(photo, arcname=photo.name)
             if candidate.stat().st_size > limit:
@@ -369,6 +401,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "PHONE: Extract saved ZIPs to get JPEGs. Keep both screens awake.",
         "If scanning stalls: sender Transfer settings -> 1465 bytes/frame, 24 fps.",
         "No photos are uploaded. QR is unencrypted; visible to other cameras.",
+        "manifest.json lists every photo's SHA-256 (python3 -m json.tool manifest.json) to re-check extracted files.",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (

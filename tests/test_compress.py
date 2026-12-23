@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compress import compress, compress_tree, publish_file, require_heif_ffmpeg
+from compress import capture_time, compress, compress_tree, publish_file, require_heif_ffmpeg
 
 
 HEIC_FIXTURE = Path(__file__).parent / "fixtures" / "tiled.heic"
@@ -222,6 +222,28 @@ class CompressionTests(unittest.TestCase):
             stamp = bundle.infolist()[0].date_time  # ZIP stores 2-second resolution
         self.assertEqual(stamp[:5], (2019, 1, 2, 3, 4))
         self.assertIn(stamp[5], (4, 5))
+
+    def test_heic_capture_date_is_read_from_exif_item(self):
+        import time
+        dated = HEIC_FIXTURE.with_name("tiled-exif.heic")
+        self.assertEqual(time.localtime(capture_time(dated))[:6], (2019, 1, 2, 3, 4, 5))
+        self.assertEqual(capture_time(HEIC_FIXTURE), HEIC_FIXTURE.stat().st_mtime)
+
+    def test_pre_1980_date_survives_in_jpeg_and_zip_batch_does_not_crash(self):
+        import time, zipfile, importlib.util
+        spec = importlib.util.spec_from_file_location("portable", Path(__file__).parent.parent / "transfer_photos.py")
+        portable = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(portable)
+        photo = self.root / "old.jpg"
+        self.exif_jpeg(photo, "320x240", (1, "1975:06:01 12:00:00"))
+        out = self.root / "jpeg" / "old.jpg"
+        compress(photo, out)
+        self.assertEqual(time.localtime(capture_time(out))[:3], (1975, 6, 1))
+        [archive] = portable.make_batches([out], self.root)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(bundle.infolist()[0].date_time[0], 1980)
+            extracted = bundle.read("old.jpg")
+        self.assertIn(b"1975:06:01 12:00:00", extracted)
 
     def test_undated_photo_falls_back_to_source_mtime(self):
         import time
