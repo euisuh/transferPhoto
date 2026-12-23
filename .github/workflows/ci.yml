@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  FFMPEG_RELEASE: autobuild-2026-12-22-12-44
+  FFMPEG_DOWNLOAD: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-22-12-44
   REQUIRE_HEIF_ASSEMBLY: "1"
 
 jobs:
@@ -25,15 +25,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pinned FFmpeg
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           asset=ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-8.1.tar.xz
-          repo=FFmpeg-Builds/FFmpeg-Builds
-          digest=$(gh api "repos/$repo/releases/tags/$FFMPEG_RELEASE" --jq ".assets[] | select(.name == \"$asset\") | .digest")
-          [[ "$digest" =~ ^sha256:[[:xdigit:]]{64}$ ]]
-          gh release download "$FFMPEG_RELEASE" --repo "$repo" --pattern "$asset" --dir "$RUNNER_TEMP"
-          echo "${digest#sha256:}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          curl -fsSL --retry 3 "$FFMPEG_DOWNLOAD/$asset" -o "$RUNNER_TEMP/$asset"
+          echo "9d8fd7411b0cced9291438a3d15adad3176ddc1a4ba7b51884d4ce3111e77240  $RUNNER_TEMP/$asset" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/${asset%.tar.xz}/bin" >> "$GITHUB_PATH"
       - run: npm ci
@@ -57,18 +52,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install pinned FFmpeg
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $asset = 'ffmpeg-n8.1.4-43-gfc652537fd-win64-lgpl-8.1.zip'
-          $repo = 'FFmpeg-Builds/FFmpeg-Builds'
-          $release = gh api "repos/$repo/releases/tags/$env:FFMPEG_RELEASE" | ConvertFrom-Json
-          $digest = ($release.assets | Where-Object name -eq $asset).digest
-          if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw 'Missing FFmpeg SHA-256' }
-          gh release download $env:FFMPEG_RELEASE --repo $repo --pattern $asset --dir $env:RUNNER_TEMP
-          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
           $archive = Join-Path $env:RUNNER_TEMP $asset
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $digest.Substring(7)) { throw 'FFmpeg SHA-256 mismatch' }
+          Invoke-WebRequest "$env:FFMPEG_DOWNLOAD/$asset" -OutFile $archive
+          $digest = 'e4abfdfd628137c9ac3fd34b828883e781ad25483ede5aa63139de30a0d9b9a4'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $digest) { throw 'FFmpeg SHA-256 mismatch' }
           Expand-Archive $archive $env:RUNNER_TEMP
           Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($asset) + '/bin') |
             Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
