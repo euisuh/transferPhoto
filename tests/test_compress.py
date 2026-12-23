@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compress import capture_time, compress, compress_tree, publish_file, require_heif_ffmpeg
+from compress import add_exif, capture_time, compress, exif_date, compress_tree, publish_file, require_heif_ffmpeg
 
 
 HEIC_FIXTURE = Path(__file__).parent / "fixtures" / "tiled.heic"
@@ -244,6 +244,53 @@ class CompressionTests(unittest.TestCase):
             self.assertEqual(bundle.infolist()[0].date_time[0], 1980)
             extracted = bundle.read("old.jpg")
         self.assertIn(b"1975:06:01 12:00:00", extracted)
+
+    def test_pre_1970_date_is_written_verbatim_on_every_platform(self):
+        photo = self.root / "older.jpg"
+        self.exif_jpeg(photo, "320x240", (1, "1965:06:01 12:00:00"))
+        out = self.root / "jpeg" / "older.jpg"
+        compress(photo, out)
+        self.assertIn(b"1965:06:01 12:00:00", out.read_bytes())
+        self.assertEqual(exif_date(out), "1965:06:01 12:00:00")
+
+    def test_date_found_in_bare_tiff_png_and_webp_exif(self):
+        import struct, zlib
+        jpeg = self.root / "s.jpg"
+        self.exif_jpeg(jpeg, "64x48", (1, "1999:12:31 23:59:58"))
+        marked = add_exif(b"\xff\xd8\xff\xd9", "1999:12:31 23:59:58")
+        tiff = marked[2 + 2 + 2 + 6:-2]
+        self.assertEqual(tiff[:4], b"MM\0*")
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(tiff)) + b"eXIf" + tiff + struct.pack(">I", zlib.crc32(b"eXIf" + tiff))
+        riff = b"WEBPEXIF" + struct.pack("<I", len(tiff)) + tiff
+        for name, blob in (("a.tif", tiff), ("a.png", png), ("a.webp", b"RIFF" + struct.pack("<I", len(riff)) + riff)):
+            path = self.root / name
+            path.write_bytes(blob)
+            self.assertEqual(exif_date(path), "1999:12:31 23:59:58", name)
+
+    def test_malformed_exif_falls_back_to_mtime_without_raising(self):
+        good = add_exif(b"\xff\xd8\xff\xd9", "2001:02:03 04:05:06")
+        tiff = good[2 + 2 + 2 + 6:-2]
+        app1 = lambda body: b"\xff\xd8\xff\xe1" + (len(body) + 2).to_bytes(2, "big") + body + b"\xff\xd9"
+        cases = {
+            "empty": b"",
+            "soi only": b"\xff\xd8",
+            "zero-length app1": b"\xff\xd8\xff\xe1\0\0\xff\xd9",
+            "app1 length past end": b"\xff\xd8\xff\xe1\xff\xff" + b"Exif\0\0",
+            "truncated ifd": app1(b"Exif\0\0" + tiff[:12]),
+            "entry count 0xFFFF": app1(b"Exif\0\0" + tiff[:8] + b"\xff\xff" + tiff[10:22] + b"\x12\x34" + tiff[24:]),
+            "ifd offset past end": app1(b"Exif\0\0" + tiff[:4] + b"\x7f\xff\xff\xff" + tiff[8:]),
+            "date offset past end": app1(b"Exif\0\0" + tiff[:-20]),
+            "non-ascii date": app1(b"Exif\0\0" + tiff[:-20] + b"\xff\xfe\xfd\xfc" * 5),
+            "not a date": app1(b"Exif\0\0" + tiff[:-20] + b"abcd:ef:gh ij:kl:mn\0"),
+            "bare header at end": b"junk" + tiff[:4],
+        }
+        for name, blob in cases.items():
+            path = self.root / "bad.bin"
+            path.write_bytes(blob)
+            os.utime(path, (1_500_000_000, 1_500_000_000))
+            with self.subTest(name):
+                self.assertIsNone(exif_date(path))
+                self.assertEqual(capture_time(path), 1_500_000_000)
 
     def test_undated_photo_falls_back_to_source_mtime(self):
         import time

@@ -94,6 +94,27 @@ def write_manifest(output, archives):
     (output / "manifest.json").write_text(json.dumps(batches, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def verify(folder, manifest=None):
+    """Hash extracted photos against manifest.json. Returns (checked, missing, mismatched)."""
+    folder = Path(folder)
+    manifest = Path(manifest) if manifest else folder / "manifest.json"
+    batches = json.loads(manifest.read_text(encoding="utf-8"))
+    found = {}
+    for path in folder.rglob("*"):
+        if path.is_file():
+            found.setdefault(path.name, path)
+    checked, missing, mismatched = 0, [], []
+    for batch in batches:
+        for name, digest in batch["photos"].items():
+            if name not in found:
+                missing.append(name)
+            elif hashlib.sha256(found[name].read_bytes()).hexdigest() != digest:
+                mismatched.append(name)
+            else:
+                checked += 1
+    return checked, missing, mismatched
+
+
 def find_ffmpeg(command):
     path = Path(command)
     if path.is_absolute():
@@ -188,7 +209,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "PHONE: Extract saved ZIPs to get JPEGs. Keep both screens awake.",
         "If scanning stalls: sender Transfer settings -> 1465 bytes/frame, 24 fps.",
         "No photos are uploaded. QR is unencrypted; visible to other cameras.",
-        "manifest.json lists every photo's SHA-256 (python3 -m json.tool manifest.json) to re-check extracted files.",
+        "After extracting on any PC: py -3 transfer_photos.py --verify <extracted folder> --manifest manifest.json",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (
@@ -212,10 +233,23 @@ def main():
     parser.add_argument("--batch-mib", type=int, default=32, help="Maximum ZIP size in MiB (1–32)")
     parser.add_argument("--batch-seconds", type=int, help="Target transfer time at the measured data rate")
     parser.add_argument("--bytes-per-second", type=int, help="Measured ZIP bytes per transfer second")
+    parser.add_argument("--verify", type=Path, metavar="FOLDER", help="Check extracted photos in FOLDER against --manifest")
+    parser.add_argument("--manifest", type=Path, help="manifest.json for --verify (default: FOLDER/manifest.json)")
     parser.add_argument("--no-open", action="store_true", help="Prepare files without opening a browser")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
     print("QR Photo Transfer " + VERSION, flush=True)
+    if args.verify:
+        try:
+            checked, missing, mismatched = verify(args.verify, args.manifest)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.exit(1, "Cannot verify: %s\n" % error)
+        for name in missing:
+            print("MISSING " + name)
+        for name in mismatched:
+            print("MISMATCH " + name)
+        print("%d OK; %d missing; %d mismatched" % (checked, len(missing), len(mismatched)))
+        raise SystemExit(bool(missing or mismatched))
     try:
         if args.folder is None:
             entered = input("Image folder: ").strip().strip('"')

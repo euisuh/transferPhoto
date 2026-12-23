@@ -76,11 +76,7 @@ def is_heif(source):
     )
 
 def check_heif_grid(source, ffmpeg):
-    executable = shutil.which(ffmpeg)
-    if executable is None:
-        raise ValueError("FFmpeg was not found")
-    executable = Path(executable).resolve()
-    ffprobe = executable.with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    ffprobe = tool(ffmpeg, "ffprobe")
     try:
         metadata = subprocess.check_output([
             str(ffprobe), "-v", "error", "-nofind_stream_info",
@@ -139,37 +135,55 @@ def tiff_date(tiff):
         return None
     return tiff[entry[2]:entry[2] + 19].decode("ascii")
 
-def capture_time(source):
-    """EXIF DateTimeOriginal as epoch seconds, else the file's mtime.
+def exif_date(source):
+    """EXIF DateTimeOriginal as 'YYYY:MM:DD HH:MM:SS', else None. Never raises on malformed input.
 
     Parsed in Python (no FFmpeg decode, so the demuxer allowlist and pixel limit are untouched).
-    JPEG: APP1 segment. HEIF: the Exif item, found by signature (FFmpeg does not expose it).
+    JPEG: APP1 segment. Everything else (HEIF, PNG eXIf, WebP EXIF, TIFF): any TIFF header, with or
+    without the optional Exif prefix; tiff_date accepts only a well-formed DateTimeOriginal entry.
     """
     try:
         with source.open("rb") as image:
             data = image.read(MAX_EXIF_SCAN)
-        tiff = None
         if data[:2] == b"\xff\xd8":
             i = 2
             while data[i] == 0xff and data[i + 1] != 0xda:
                 length = struct.unpack_from(">H", data, i + 2)[0]
                 if data[i + 1] == 0xe1 and data[i + 4:i + 10] == b"Exif\0\0":
-                    tiff = data[i + 10:i + 2 + length]
+                    candidates = [data[i + 10:i + 2 + length]]
                     break
                 i += 2 + length
+            else:
+                return None
         else:
-            found = [data.find(b"Exif\0\0" + order) for order in (b"MM\0*", b"II*\0")]
-            found = [n for n in found if n >= 0]
-            tiff = data[min(found) + 6:] if found else None
-        if tiff and (tag := tiff_date(tiff)):
-            return time.mktime(time.strptime(tag, "%Y:%m:%d %H:%M:%S"))
-    except (OSError, ValueError, OverflowError, KeyError, IndexError, struct.error):
+            headers = re.finditer(rb"MM\0\*|II\*\0", data)
+            candidates = (data[m.start():] for _, m in zip(range(16), headers))
+        for tiff in candidates:
+            try:
+                tag = tiff_date(tiff)
+            except (ValueError, KeyError, IndexError, struct.error):
+                continue
+            if tag:
+                time.strptime(tag, "%Y:%m:%d %H:%M:%S")  # reject non-dates
+                return tag
+    except (OSError, ValueError, KeyError, IndexError, struct.error):
         pass
-    return source.stat().st_mtime
+    return None
 
-def add_exif(jpeg, when):
+def to_epoch(stamp, fallback):
+    """Local-time epoch for an EXIF date string, or fallback (Windows mktime fails before 1970)."""
+    try:
+        return time.mktime(time.strptime(stamp, "%Y:%m:%d %H:%M:%S"))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return fallback
+
+def capture_time(source):
+    """EXIF DateTimeOriginal as epoch seconds, else the file's mtime."""
+    return to_epoch(exif_date(source), source.stat().st_mtime)
+
+def add_exif(jpeg, stamp):
     """Insert an EXIF block holding only Orientation=1 and DateTimeOriginal (no GPS or camera data)."""
-    stamp = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(when)).encode() + b"\0"
+    stamp = stamp.encode() + b"\0"
     tiff = (b"MM\0*" + struct.pack(">I", 8)
             + struct.pack(">H", 2) + struct.pack(">HHIHH", 0x112, 3, 1, 1, 0)
             + struct.pack(">HHII", 0x8769, 4, 1, 38) + struct.pack(">I", 0)
@@ -198,7 +212,10 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
     if heif:
         require_heif_ffmpeg(ffmpeg)
         check_heif_grid(source, ffmpeg)
-    when = capture_time(source)
+    stamp = exif_date(source)
+    mtime = source.stat().st_mtime
+    when = to_epoch(stamp, mtime)
+    stamp = stamp or time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(mtime))
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
@@ -224,7 +241,7 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
                 raise ValueError("FFmpeg timed out after 60 seconds") from error
             data = candidate.read_bytes()
             # Dates only: the capture time keeps phone galleries in order; GPS stays stripped.
-            stamped = add_exif(data, when)
+            stamped = add_exif(data, stamp)
             if len(stamped) < max_bytes:
                 candidate.write_bytes(stamped)
                 os.utime(candidate, (when, when))
@@ -305,6 +322,27 @@ def write_manifest(output, archives):
             photos = {name: hashlib.sha256(bundle.read(name)).hexdigest() for name in bundle.namelist()}
         batches.append({"batch": index, "of": len(archives), "zip": archive.name, "photos": photos})
     (output / "manifest.json").write_text(json.dumps(batches, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def verify(folder, manifest=None):
+    """Hash extracted photos against manifest.json. Returns (checked, missing, mismatched)."""
+    folder = Path(folder)
+    manifest = Path(manifest) if manifest else folder / "manifest.json"
+    batches = json.loads(manifest.read_text(encoding="utf-8"))
+    found = {}
+    for path in folder.rglob("*"):
+        if path.is_file():
+            found.setdefault(path.name, path)
+    checked, missing, mismatched = 0, [], []
+    for batch in batches:
+        for name, digest in batch["photos"].items():
+            if name not in found:
+                missing.append(name)
+            elif hashlib.sha256(found[name].read_bytes()).hexdigest() != digest:
+                mismatched.append(name)
+            else:
+                checked += 1
+    return checked, missing, mismatched
 
 
 def find_ffmpeg(command):
@@ -401,7 +439,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "PHONE: Extract saved ZIPs to get JPEGs. Keep both screens awake.",
         "If scanning stalls: sender Transfer settings -> 1465 bytes/frame, 24 fps.",
         "No photos are uploaded. QR is unencrypted; visible to other cameras.",
-        "manifest.json lists every photo's SHA-256 (python3 -m json.tool manifest.json) to re-check extracted files.",
+        "After extracting on any PC: py -3 transfer_photos.py --verify <extracted folder> --manifest manifest.json",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (
@@ -425,10 +463,23 @@ def main():
     parser.add_argument("--batch-mib", type=int, default=32, help="Maximum ZIP size in MiB (1–32)")
     parser.add_argument("--batch-seconds", type=int, help="Target transfer time at the measured data rate")
     parser.add_argument("--bytes-per-second", type=int, help="Measured ZIP bytes per transfer second")
+    parser.add_argument("--verify", type=Path, metavar="FOLDER", help="Check extracted photos in FOLDER against --manifest")
+    parser.add_argument("--manifest", type=Path, help="manifest.json for --verify (default: FOLDER/manifest.json)")
     parser.add_argument("--no-open", action="store_true", help="Prepare files without opening a browser")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
     print("QR Photo Transfer " + VERSION, flush=True)
+    if args.verify:
+        try:
+            checked, missing, mismatched = verify(args.verify, args.manifest)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.exit(1, "Cannot verify: %s\n" % error)
+        for name in missing:
+            print("MISSING " + name)
+        for name in mismatched:
+            print("MISMATCH " + name)
+        print("%d OK; %d missing; %d mismatched" % (checked, len(missing), len(mismatched)))
+        raise SystemExit(bool(missing or mismatched))
     try:
         if args.folder is None:
             entered = input("Image folder: ").strip().strip('"')

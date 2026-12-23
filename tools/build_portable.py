@@ -31,7 +31,7 @@ source = (root / "compress.py").read_text()
 lines = source.splitlines()
 parts = ["\n".join(lines[(getattr(node, "decorator_list", []) or [node])[0].lineno - 1:node.end_lineno])
          for node in ast.parse(source).body
-         if (isinstance(node, ast.FunctionDef) and node.name in {"compress", "publish_file", "is_photo", "is_heif", "require_heif_ffmpeg", "check_heif_grid", "tool", "capture_time", "tiff_date", "add_exif", "jpeg_size"}) or
+         if (isinstance(node, ast.FunctionDef) and node.name in {"compress", "publish_file", "is_photo", "is_heif", "require_heif_ffmpeg", "check_heif_grid", "tool", "capture_time", "exif_date", "to_epoch", "tiff_date", "add_exif", "jpeg_size"}) or
          (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in {"EXTENSIONS", "MAX_BYTES", "MAX_PIXELS", "MAX_EXIF_SCAN", "IMAGE_DEMUXERS", "HEIF_BRANDS"}
                                               for target in node.targets))]
 template = (root / "portable_sender.py.in").read_text()

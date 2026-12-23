@@ -99,6 +99,26 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(manifest, [{"batch": 1, "of": 1, "zip": archives[0].name,
                                      "photos": {"good.jpg.jpg": hashlib.sha256(b"jpeg").hexdigest()}}])
 
+    def test_verify_reports_missing_and_mismatched_extracted_files(self):
+        folder = self.root / "extracted"
+        folder.mkdir()
+        (folder / "a.jpg").write_bytes(b"a")
+        (folder / "b.jpg").write_bytes(b"changed")
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps([{"batch": 1, "of": 1, "zip": "photos-001.zip", "photos": {
+            name: hashlib.sha256(data).hexdigest() for name, data in
+            (("a.jpg", b"a"), ("b.jpg", b"b"), ("c.jpg", b"c"))}}]))
+        self.assertEqual(portable.verify(folder, manifest), (1, ["c.jpg"], ["b.jpg"]))
+        script = ROOT / "transfer_photos.py"
+        result = subprocess.run([sys.executable, "-I", "-S", str(script), "--verify", str(folder),
+                                 "--manifest", str(manifest)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("MISSING c.jpg", result.stdout)
+        self.assertIn("MISMATCH b.jpg", result.stdout)
+        (folder / "b.jpg").write_bytes(b"b")
+        (folder / "c.jpg").write_bytes(b"c")
+        self.assertEqual(portable.verify(folder, manifest), (3, [], []))
+
     def test_batches_split_at_actual_size_including_unicode_zip_headers(self):
         photos = []
         for name in ("one.jpg", "여행.jpg", "three.jpg"):
