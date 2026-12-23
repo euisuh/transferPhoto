@@ -9,7 +9,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compress import compress, compress_tree, publish_file
+from compress import compress, compress_tree, publish_file, require_heif_ffmpeg
+
+
+HEIC_FIXTURE = Path(__file__).parent / "fixtures" / "tiled.heic"
 
 
 class CompressionTests(unittest.TestCase):
@@ -55,6 +58,27 @@ class CompressionTests(unittest.TestCase):
             self.assertEqual(compress_tree(self.source, self.output), [Path("nested/photo.png")])
         self.assertIn("FAILED", output.getvalue())
         self.assertFalse((self.output / "nested" / "photo.png.jpg").exists())
+
+    def test_inaccessible_photo_is_reported(self):
+        with patch.object(Path, "lstat", side_effect=PermissionError("inspection blocked")):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(compress_tree(self.source, self.output), [Path("nested/photo.png")])
+        self.assertIn("inspection blocked", output.getvalue())
+
+    def test_heic_grid_is_assembled_or_rejected_by_older_ffmpeg(self):
+        destination = self.output / "tiled.jpg"
+        try:
+            require_heif_ffmpeg("ffmpeg")
+        except ValueError:
+            with self.assertRaisesRegex(ValueError, "FFmpeg 8.1"):
+                compress(HEIC_FIXTURE, destination)
+            self.assertFalse(destination.exists())
+            return
+        compress(HEIC_FIXTURE, destination)
+        dimensions = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "json", str(destination),
+        ]))["streams"][0]
+        self.assertEqual(dimensions, {"width": 1024, "height": 512})
 
     @unittest.skipIf(os.name == "nt", "Windows uses non-overwriting rename")
     def test_non_windows_copy_fallback_never_overwrites_and_cleans_up(self):

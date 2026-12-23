@@ -1,15 +1,34 @@
 #!/usr/bin/env python3
 """Compress a photo tree into a separate tree without modifying originals."""
 import argparse
+from functools import lru_cache
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".heic", ".heif", ".avif"}
 MAX_BYTES = 10_000_000
 IMAGE_DEMUXERS = "jpeg_pipe,png_pipe,apng,webp_pipe,webp,tiff_pipe,bmp_pipe,mov,heif"
+HEIF_EXTENSIONS = {".heic", ".heif"}
+
+
+def is_photo(path):
+    return path.suffix.lower() in EXTENSIONS and stat.S_ISREG(path.lstat().st_mode)
+
+
+@lru_cache(maxsize=4)
+def require_heif_ffmpeg(ffmpeg):
+    try:
+        version = subprocess.check_output([ffmpeg, "-version"], timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Could not check FFmpeg version. HEIC/HEIF requires FFmpeg 8.1 or newer.") from error
+    match = re.match(rb"ffmpeg version (?:n)?(\d+)\.(\d+)", version)
+    if not match or tuple(map(int, match.groups())) < (8, 1):
+        raise ValueError("HEIC/HEIF requires FFmpeg 8.1 or newer to assemble tiled photos.")
 
 
 def publish_file(candidate, destination, allow_copy=False):
@@ -35,6 +54,9 @@ def publish_file(candidate, destination, allow_copy=False):
 
 
 def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffmpeg="ffmpeg"):
+    heif = source.suffix.lower() in HEIF_EXTENSIONS
+    if heif:
+        require_heif_ffmpeg(ffmpeg)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
@@ -51,7 +73,9 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-y",
                     "-format_whitelist", IMAGE_DEMUXERS, "-protocol_whitelist", "file",
                     "-max_pixels", "100000000", "-err_detect", "explode", *input_format, "-i", str(source),
-                    "-frames:v", "1", "-vf", scale, "-map_metadata", "-1",
+                    "-frames:v", "1",
+                    # FFmpeg feeds assembled HEIF grids from an internal complex filtergraph.
+                    "-filter_complex" if heif else "-vf", scale, "-map_metadata", "-1",
                     "-c:v", "mjpeg", "-q:v", str(quality),
                     "-pix_fmt", "yuvj420p", "-update", "1", str(candidate),
                 ], check=True, capture_output=True, timeout=60)
@@ -82,11 +106,11 @@ def compress_tree(source, output, edge=2048, quality=3, max_bytes=MAX_BYTES):
               for folder, _, names in os.walk(source, onerror=scan_error)
               for name in names)
     for photo in sorted(photos):
-        if photo.is_symlink() or not photo.is_file() or photo.suffix.lower() not in EXTENSIONS:
-            continue
         relative = photo.relative_to(source)
         destination = output / relative.parent / (relative.name + ".jpg")
         try:
+            if not is_photo(photo):
+                continue
             size = compress(photo, destination, edge, quality, max_bytes)
             count += 1
             print(f"{relative}: {photo.stat().st_size:,} -> {size:,} bytes")

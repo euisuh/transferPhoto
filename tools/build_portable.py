@@ -28,9 +28,11 @@ assets = {"sender.html": sender.decode("utf-8"),
           "SHA-256: " + expected + "\n"}
 encoded = base64.b85encode(zlib.compress(json.dumps(assets, ensure_ascii=False).encode("utf-8"), 9)).decode("ascii")
 source = (root / "compress.py").read_text()
-parts = [ast.get_source_segment(source, node) for node in ast.parse(source).body
-         if (isinstance(node, ast.FunctionDef) and node.name in {"compress", "publish_file"}) or
-         (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in {"EXTENSIONS", "MAX_BYTES", "IMAGE_DEMUXERS"}
+lines = source.splitlines()
+parts = ["\n".join(lines[(getattr(node, "decorator_list", []) or [node])[0].lineno - 1:node.end_lineno])
+         for node in ast.parse(source).body
+         if (isinstance(node, ast.FunctionDef) and node.name in {"compress", "publish_file", "is_photo", "require_heif_ffmpeg"}) or
+         (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in {"EXTENSIONS", "MAX_BYTES", "IMAGE_DEMUXERS", "HEIF_EXTENSIONS"}
                                               for target in node.targets))]
 template = (root / "portable_sender.py.in").read_text()
 script = template.replace("# @COMPRESSOR@", "\n\n".join(parts)).replace('"@ASSETS@"', repr(encoded))
