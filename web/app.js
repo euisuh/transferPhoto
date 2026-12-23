@@ -7,6 +7,7 @@ const receiver = new Receiver();
 let files = [], transfer, index = 0, timer, playing = false, stream, scanning = false, saving = false, photoURL, scanTimer, cameraGeneration = 0;
 const scanCanvas = document.createElement('canvas');
 const scanContext = scanCanvas.getContext('2d', { willReadFrequently: true });
+const fps = () => Math.min(10, Math.max(1, Number($('fps').value) || 3));
 
 function stopPlayback() {
   playing = false;
@@ -54,7 +55,7 @@ async function choose() {
     $('send-status').textContent = 'Preparing photo…';
     transfer = await createTransfer(new Uint8Array(await file.arrayBuffer()), file.webkitRelativePath || file.name);
     index = 0;
-    const seconds = Math.ceil(transfer.count / Math.max(1, Number($('fps').value) || 3));
+    const seconds = Math.ceil(transfer.count / fps());
     $('send-status').textContent = `${transfer.name} · ${(file.size / 1000).toFixed(1)} KB · ${transfer.count} frames · ${Math.ceil(seconds / 60)} min per loop. Phone must finish before selecting another photo.`;
     await draw();
     for (const id of ['play', 'previous', 'next']) $(id).disabled = false;
@@ -85,13 +86,13 @@ async function tick() {
   index = (index + 1) % transfer.count;
   try { await draw(); }
   catch (error) { stopPlayback(); $('send-status').textContent = error.message; return; }
-  if (playing) timer = setTimeout(tick, 1000 / Math.min(10, Math.max(1, Number($('fps').value) || 3)));
+  if (playing) timer = setTimeout(tick, 1000 / fps());
 }
 $('play').onclick = () => {
   if (playing) return stopPlayback();
   playing = true;
   $('play').textContent = 'Pause';
-  timer = setTimeout(tick, 1000 / Math.min(10, Math.max(1, Number($('fps').value) || 3)));
+  timer = setTimeout(tick, 1000 / fps());
 };
 for (const [id, offset] of [['previous', -1], ['next', 1]]) $(id).onclick = async () => {
   stopPlayback();
@@ -105,11 +106,20 @@ async function complete() {
   $('camera').disabled = true;
   try {
     const bytes = await receiver.finish();
-    photoURL = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+    const blob = new Blob([bytes], { type: 'image/jpeg' });
+    const bitmap = await createImageBitmap(blob).catch(() => {
+      throw new Error('Received JPEG could not be decoded.');
+    });
+    const { width, height } = bitmap;
+    bitmap.close();
+    if (!width || !height || width > 32768 || height > 32768 || width * height > 100_000_000) {
+      throw new Error('Received JPEG exceeds the supported dimensions.');
+    }
+    photoURL = URL.createObjectURL(blob);
     $('preview').src = photoURL;
     $('preview').hidden = false;
     $('save').href = photoURL;
-    $('save').download = receiver.transfer.name.split('/').pop();
+    $('save').download = receiver.transfer.name.split('/').pop().replace(/\.jpe?g$/i, '.jpg');
     $('save').hidden = false;
     $('receive-status').textContent = `Verified SHA-256 · ${receiver.transfer.name} · ${bytes.length.toLocaleString()} bytes. Save JPEG, then reset for the next photo.`;
   } catch (error) { $('receive-status').textContent = error.message; }

@@ -24,11 +24,12 @@ assets = {"sender.html": sender.decode("utf-8"),
 encoded = base64.b85encode(zlib.compress(json.dumps(assets, ensure_ascii=False).encode("utf-8"), 9)).decode("ascii")
 source = (root / "compress.py").read_text()
 parts = [ast.get_source_segment(source, node) for node in ast.parse(source).body
-         if (isinstance(node, ast.FunctionDef) and node.name == "compress") or
-         (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in {"EXTENSIONS", "MAX_BYTES"}
+         if (isinstance(node, ast.FunctionDef) and node.name in {"compress", "publish_file"}) or
+         (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in {"EXTENSIONS", "MAX_BYTES", "IMAGE_DEMUXERS"}
                                               for target in node.targets))]
 template = (root / "portable_sender.py.in").read_text()
 script = template.replace("# @COMPRESSOR@", "\n\n".join(parts)).replace('"@ASSETS@"', repr(encoded))
 compile(script, "transfer_photos.py", "exec")
-(root / "transfer_photos.py").write_text(script, encoding="utf-8", newline="\n")
+for name in ("transfer_photos.py", "transfer_photos.txt"):
+    (root / name).write_bytes(script.encode("utf-8"))
 print("Built transfer_photos.py: %s bytes" % format(len(script.encode("utf-8")), ","))

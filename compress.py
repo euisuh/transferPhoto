@@ -3,11 +3,35 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".heic", ".heif", ".avif"}
 MAX_BYTES = 10_000_000
+IMAGE_DEMUXERS = "jpeg_pipe,png_pipe,apng,webp_pipe,webp,tiff_pipe,bmp_pipe,mov,heif"
+
+
+def publish_file(candidate, destination, allow_copy=False):
+    if os.name == "nt":
+        # Same-volume Windows rename works on FAT/exFAT and refuses replacement.
+        candidate.rename(destination)
+        return
+    try:
+        os.link(candidate, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        if not allow_copy:
+            raise
+        with candidate.open("rb") as source:
+            target = destination.open("xb")
+            try:
+                with target:
+                    shutil.copyfileobj(source, target)
+            except BaseException:
+                destination.unlink()
+                raise
 
 
 def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffmpeg="ffmpeg"):
@@ -18,15 +42,19 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
         candidate = Path(temporary) / "photo.jpg"
         for _ in range(20):
             scale = f"scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease"
-            subprocess.run([
-                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-i", str(source), "-frames:v", "1", "-vf", scale,
-                "-map_metadata", "-1", "-c:v", "mjpeg", "-q:v", str(quality),
-                "-pix_fmt", "yuvj420p", "-update", "1", str(candidate),
-            ], check=True, capture_output=True)
+            try:
+                subprocess.run([
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-format_whitelist", IMAGE_DEMUXERS, "-protocol_whitelist", "file",
+                    "-max_pixels", "100000000", "-i", str(source.resolve()),
+                    "-frames:v", "1", "-vf", scale, "-map_metadata", "-1",
+                    "-c:v", "mjpeg", "-q:v", str(quality),
+                    "-pix_fmt", "yuvj420p", "-update", "1", str(candidate),
+                ], check=True, capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("FFmpeg timed out after 60 seconds") from error
             if candidate.stat().st_size < max_bytes:
-                # A hard link publishes atomically and refuses to replace an existing file.
-                os.link(candidate, destination)
+                publish_file(candidate, destination, allow_copy=True)
                 return destination.stat().st_size
             edge = max(16, int(edge * 0.8))
         raise ValueError(f"Cannot compress below {max_bytes} bytes: {source}")

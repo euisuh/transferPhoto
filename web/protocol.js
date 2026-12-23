@@ -8,6 +8,7 @@ export async function digest(bytes) {
 
 function validName(name) {
   return typeof name === 'string' && new TextEncoder().encode(name).length <= 256 &&
+    /\.jpe?g$/i.test(name) &&
     name.length > 0 && !/[\\\u0000-\u001f\u007f]/.test(name) &&
     name.split('/').every(part => part && part !== '.' && part !== '..');
 }
@@ -58,7 +59,7 @@ export class Receiver {
     const bytes = new Uint8Array(transfer.size);
     for (let index = 0; index < transfer.count; index++) bytes.set(this.chunks.get(index), index * CHUNK_BYTES);
     if (await digest(bytes) !== transfer.hash) throw new Error('Checksum failed. Reset and scan again.');
-    if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) throw new Error('Received file is not JPEG.');
+    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) throw new Error('Received file is not JPEG.');
     return bytes;
   }
 }

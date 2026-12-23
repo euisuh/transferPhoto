@@ -1,11 +1,15 @@
 import hashlib
+from contextlib import redirect_stdout
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from compress import compress_tree
+from compress import compress, compress_tree, publish_file
 
 
 class CompressionTests(unittest.TestCase):
@@ -45,8 +49,39 @@ class CompressionTests(unittest.TestCase):
 
     def test_bad_image_is_reported_without_publishing_partial_output(self):
         self.photo.write_bytes(b"not a photo")
-        self.assertEqual(compress_tree(self.source, self.output), [Path("nested/photo.png")])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(compress_tree(self.source, self.output), [Path("nested/photo.png")])
+        self.assertIn("FAILED", output.getvalue())
         self.assertFalse((self.output / "nested" / "photo.png.jpg").exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows uses non-overwriting rename")
+    def test_non_windows_copy_fallback_never_overwrites_and_cleans_up(self):
+        destination = self.output / "photo.jpg"
+        with patch("compress.os.link", side_effect=OSError("hard links unsupported")) as link:
+            size = compress(self.photo, destination, edge=128)
+            link.assert_called_once()
+            self.assertEqual(destination.stat().st_size, size)
+            original = destination.read_bytes()
+            with self.assertRaises(FileExistsError):
+                publish_file(self.photo, destination, allow_copy=True)
+            self.assertEqual(destination.read_bytes(), original)
+            destination.unlink()
+            with patch("compress.shutil.copyfileobj", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    publish_file(self.photo, destination, allow_copy=True)
+            self.assertFalse(destination.exists())
+
+    def test_playlist_input_is_rejected_and_timeout_has_no_output(self):
+        playlist = self.source / "playlist.jpg"
+        playlist.write_text("ffconcat version 1.0\nfile 'nested/photo.png'\n")
+        destination = self.output / "photo.jpg"
+        with self.assertRaises(subprocess.CalledProcessError):
+            compress(playlist, destination)
+        with patch("compress.subprocess.run", side_effect=subprocess.TimeoutExpired("ffmpeg", 60)):
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                compress(self.photo, destination)
+        self.assertFalse(destination.exists())
 
     def test_empty_photo_folder_is_not_reported_as_success(self):
         empty = self.root / "empty"

@@ -19,5 +19,5 @@ if args.cert:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(args.cert, args.key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
-print(f"Open {'https' if args.cert else 'http'}://{'<computer-LAN-IP>' if args.cert else host}:{args.port}", flush=True)
+print(f"Open {'https' if args.cert else 'http'}://{'<computer-LAN-IP>' if args.cert else host}:{server.server_port}", flush=True)
 server.serve_forever()

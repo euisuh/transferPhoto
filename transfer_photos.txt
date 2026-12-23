@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +24,29 @@ EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".heic"
 
 MAX_BYTES = 10_000_000
 
+IMAGE_DEMUXERS = "jpeg_pipe,png_pipe,apng,webp_pipe,webp,tiff_pipe,bmp_pipe,mov,heif"
+
+def publish_file(candidate, destination, allow_copy=False):
+    if os.name == "nt":
+        # Same-volume Windows rename works on FAT/exFAT and refuses replacement.
+        candidate.rename(destination)
+        return
+    try:
+        os.link(candidate, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        if not allow_copy:
+            raise
+        with candidate.open("rb") as source:
+            target = destination.open("xb")
+            try:
+                with target:
+                    shutil.copyfileobj(source, target)
+            except BaseException:
+                destination.unlink()
+                raise
+
 def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffmpeg="ffmpeg"):
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
@@ -31,15 +55,19 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
         candidate = Path(temporary) / "photo.jpg"
         for _ in range(20):
             scale = f"scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease"
-            subprocess.run([
-                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-i", str(source), "-frames:v", "1", "-vf", scale,
-                "-map_metadata", "-1", "-c:v", "mjpeg", "-q:v", str(quality),
-                "-pix_fmt", "yuvj420p", "-update", "1", str(candidate),
-            ], check=True, capture_output=True)
+            try:
+                subprocess.run([
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-format_whitelist", IMAGE_DEMUXERS, "-protocol_whitelist", "file",
+                    "-max_pixels", "100000000", "-i", str(source.resolve()),
+                    "-frames:v", "1", "-vf", scale, "-map_metadata", "-1",
+                    "-c:v", "mjpeg", "-q:v", str(quality),
+                    "-pix_fmt", "yuvj420p", "-update", "1", str(candidate),
+                ], check=True, capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("FFmpeg timed out after 60 seconds") from error
             if candidate.stat().st_size < max_bytes:
-                # A hard link publishes atomically and refuses to replace an existing file.
-                os.link(candidate, destination)
+                publish_file(candidate, destination, allow_copy=True)
                 return destination.stat().st_size
             edge = max(16, int(edge * 0.8))
         raise ValueError(f"Cannot compress below {max_bytes} bytes: {source}")
@@ -78,15 +106,35 @@ def make_batches(photos, output, limit=BATCH_BYTES):
     archives = []
     for index, batch in enumerate(batches, 1):
         archive = output / ("photos-%03d.zip" % index)
-        with archive.open("xb") as handle:
-            with zipfile.ZipFile(handle, "w", compression=zipfile.ZIP_STORED) as bundle:
+        with tempfile.TemporaryDirectory(dir=output) as temporary:
+            candidate = Path(temporary) / archive.name
+            with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED) as bundle:
                 for photo in batch:
                     bundle.write(photo, arcname=photo.name)
-        if archive.stat().st_size > limit:
-            archive.unlink()
-            raise ValueError("ZIP exceeded batch limit")
+            if candidate.stat().st_size > limit:
+                raise ValueError("ZIP exceeded batch limit")
+            with zipfile.ZipFile(candidate) as bundle:
+                if bundle.namelist() != [photo.name for photo in batch] or bundle.testzip() is not None:
+                    raise ValueError("ZIP validation failed")
+            publish_file(candidate, archive)
         archives.append(archive)
     return archives
+
+
+def find_ffmpeg(command):
+    path = Path(command)
+    if path.is_absolute():
+        candidates = [path]
+    elif path.name == command and not path.drive:
+        if os.name == "nt" and not path.suffix:
+            path = path.with_suffix(".exe")
+        candidates = [Path(entry) / path for entry in os.get_exec_path() if Path(entry).is_absolute()]
+    else:
+        return None
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.resolve())
+    return None
 
 
 def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg"):
@@ -95,7 +143,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg"):
         raise ValueError("Image folder does not exist: " + str(source))
     if not 16 <= edge <= 32768 or not 1 <= quality <= 31:
         raise ValueError("Use edge 16-32768 and quality 1-31")
-    executable = shutil.which(ffmpeg)
+    executable = find_ffmpeg(ffmpeg)
     if not executable:
         raise ValueError("FFmpeg not found. Add it to PATH or use --ffmpeg C:\\path\\ffmpeg.exe")
     photos = sorted(photo for photo in source.iterdir()
@@ -103,7 +151,10 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg"):
     if not photos:
         raise ValueError("No supported images in folder (subfolders are not scanned)")
     if output is None:
-        output = Path(tempfile.mkdtemp(prefix="qr-photos-", dir=str(source.parent)))
+        try:
+            output = Path(tempfile.mkdtemp(prefix="qr-photos-", dir=source.parent))
+        except OSError as error:
+            raise ValueError("Cannot create output beside the input folder. Pass --output with a writable path.") from error
     else:
         output = Path(output).resolve()
         if output == source or output in source.parents:
@@ -147,6 +198,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg"):
 
 
 def main():
+    sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Compress one photo folder and open an offline Decimen QR sender.")
     parser.add_argument("folder", nargs="?", type=Path, help="Folder containing all images")
     parser.add_argument("--output", type=Path, help="New output folder; never overwrite an existing folder")
