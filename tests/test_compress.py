@@ -205,6 +205,25 @@ class CompressionTests(unittest.TestCase):
         frame = self.probe(out, "frame=width,height")
         self.assertEqual((frame["width"], frame["height"]), (200, 400))
 
+    def test_heif_irot_rotation_is_applied_to_assembled_grid(self):
+        out = self.root / "out.jpg"
+        compress(HEIC_FIXTURE.with_name("tiled-irot.heic"), out)
+        frame = self.probe(out, "frame=width,height")
+        self.assertEqual((frame["width"], frame["height"]), (512, 1024))  # 1024x512 grid, irot=90 degrees
+
+    def test_bad_date_in_first_tiff_header_does_not_hide_a_valid_later_one(self):
+        valid = add_exif(b"\xff\xd8\xff\xd9", "2001:02:03 04:05:06")[12:-2]
+        junk = add_exif(b"\xff\xd8\xff\xd9", "0000:00:00 00:00:00")[12:-2]
+        path = self.root / "two.bin"
+        path.write_bytes(b"xx" + junk + b"yy" + valid)
+        self.assertEqual(exif_date(path), "2001:02:03 04:05:06")
+
+    def test_jpeg_fill_bytes_before_marker_do_not_hide_exif_date(self):
+        jpeg = add_exif(b"\xff\xd8\xff\xd9", "2001:02:03 04:05:06")
+        path = self.root / "pad.jpg"
+        path.write_bytes(b"\xff\xd8\xff\xff\xff\xfe\0\x02" + jpeg[2:])
+        self.assertEqual(exif_date(path), "2001:02:03 04:05:06")
+
     def test_capture_date_survives_without_gps_and_sets_mtime_and_zip_time(self):
         import time, zipfile
         photo = self.root / "dated.jpg"

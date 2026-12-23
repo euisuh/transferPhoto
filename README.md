@@ -74,7 +74,7 @@ The original prototype transferring a JPEG in a browser test.
 
 ## Compress a folder
 
-The sections below describe the original developer prototype, which needs npm. They are not required for the single-file Windows sender above; its QR format comes from Decimen.
+The sections below describe the original developer prototype, a fallback/demo that needs npm. It is much slower than Decimen: its frames carry 700 bytes at 1–10 fps (default 3), so a 10 MB photo takes about 79 minutes per loop, and progress is lost if the tab closes. Use the single-file Windows sender above for real transfers; its QR format comes from Decimen.
 
 Requires Python 3, FFmpeg, Node.js and npm. Keep input and output folders separate.
 

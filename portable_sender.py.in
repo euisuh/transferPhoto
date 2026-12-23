@@ -102,16 +102,18 @@ def verify(folder, manifest=None):
     found = {}
     for path in folder.rglob("*"):
         if path.is_file():
-            found.setdefault(path.name, path)
+            found.setdefault(path.name, []).append(path)
     checked, missing, mismatched = 0, [], []
     for batch in batches:
         for name, digest in batch["photos"].items():
             if name not in found:
                 missing.append(name)
-            elif hashlib.sha256(found[name].read_bytes()).hexdigest() != digest:
-                mismatched.append(name)
+            elif any(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path in found[name]):
+                checked += 1  # any matching copy passes; stale duplicates do not decide the result
             else:
-                checked += 1
+                mismatched.append(name)
+    if not checked and not missing and not mismatched:
+        raise ValueError("Manifest lists no photos")
     return checked, missing, mismatched
 
 

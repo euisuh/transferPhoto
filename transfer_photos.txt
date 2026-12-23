@@ -147,7 +147,11 @@ def exif_date(source):
             data = image.read(MAX_EXIF_SCAN)
         if data[:2] == b"\xff\xd8":
             i = 2
-            while data[i] == 0xff and data[i + 1] != 0xda:
+            while data[i] == 0xff:
+                while data[i + 1] == 0xff:  # legal 0xFF fill bytes before a marker
+                    i += 1
+                if data[i + 1] == 0xda:
+                    return None
                 length = struct.unpack_from(">H", data, i + 2)[0]
                 if data[i + 1] == 0xe1 and data[i + 4:i + 10] == b"Exif\0\0":
                     candidates = [data[i + 10:i + 2 + length]]
@@ -161,11 +165,11 @@ def exif_date(source):
         for tiff in candidates:
             try:
                 tag = tiff_date(tiff)
+                if tag:
+                    time.strptime(tag, "%Y:%m:%d %H:%M:%S")  # reject non-dates
+                    return tag
             except (ValueError, KeyError, IndexError, struct.error):
                 continue
-            if tag:
-                time.strptime(tag, "%Y:%m:%d %H:%M:%S")  # reject non-dates
-                return tag
     except (OSError, ValueError, KeyError, IndexError, struct.error):
         pass
     return None
@@ -332,16 +336,18 @@ def verify(folder, manifest=None):
     found = {}
     for path in folder.rglob("*"):
         if path.is_file():
-            found.setdefault(path.name, path)
+            found.setdefault(path.name, []).append(path)
     checked, missing, mismatched = 0, [], []
     for batch in batches:
         for name, digest in batch["photos"].items():
             if name not in found:
                 missing.append(name)
-            elif hashlib.sha256(found[name].read_bytes()).hexdigest() != digest:
-                mismatched.append(name)
+            elif any(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path in found[name]):
+                checked += 1  # any matching copy passes; stale duplicates do not decide the result
             else:
-                checked += 1
+                mismatched.append(name)
+    if not checked and not missing and not mismatched:
+        raise ValueError("Manifest lists no photos")
     return checked, missing, mismatched
 
 

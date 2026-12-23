@@ -119,6 +119,20 @@ class PortableTests(unittest.TestCase):
         (folder / "c.jpg").write_bytes(b"c")
         self.assertEqual(portable.verify(folder, manifest), (3, [], []))
 
+    def test_verify_accepts_any_matching_duplicate_and_rejects_empty_manifest(self):
+        folder = self.root / "dups"
+        (folder / "old").mkdir(parents=True)
+        (folder / "new").mkdir()
+        (folder / "old" / "a.jpg").write_bytes(b"stale")
+        (folder / "new" / "a.jpg").write_bytes(b"a")
+        manifest = self.root / "m.json"
+        manifest.write_text(json.dumps([{"batch": 1, "of": 1, "zip": "z", "photos": {
+            "a.jpg": hashlib.sha256(b"a").hexdigest()}}]))
+        self.assertEqual(portable.verify(folder, manifest), (1, [], []))
+        manifest.write_text(json.dumps([{"batch": 1, "of": 1, "zip": "z", "photos": {}}]))
+        with self.assertRaisesRegex(ValueError, "no photos"):
+            portable.verify(folder, manifest)
+
     def test_batches_split_at_actual_size_including_unicode_zip_headers(self):
         photos = []
         for name in ("one.jpg", "여행.jpg", "three.jpg"):

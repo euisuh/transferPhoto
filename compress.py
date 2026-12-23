@@ -138,7 +138,11 @@ def exif_date(source):
             data = image.read(MAX_EXIF_SCAN)
         if data[:2] == b"\xff\xd8":
             i = 2
-            while data[i] == 0xff and data[i + 1] != 0xda:
+            while data[i] == 0xff:
+                while data[i + 1] == 0xff:  # legal 0xFF fill bytes before a marker
+                    i += 1
+                if data[i + 1] == 0xda:
+                    return None
                 length = struct.unpack_from(">H", data, i + 2)[0]
                 if data[i + 1] == 0xe1 and data[i + 4:i + 10] == b"Exif\0\0":
                     candidates = [data[i + 10:i + 2 + length]]
@@ -152,11 +156,11 @@ def exif_date(source):
         for tiff in candidates:
             try:
                 tag = tiff_date(tiff)
+                if tag:
+                    time.strptime(tag, "%Y:%m:%d %H:%M:%S")  # reject non-dates
+                    return tag
             except (ValueError, KeyError, IndexError, struct.error):
                 continue
-            if tag:
-                time.strptime(tag, "%Y:%m:%d %H:%M:%S")  # reject non-dates
-                return tag
     except (OSError, ValueError, KeyError, IndexError, struct.error):
         pass
     return None
