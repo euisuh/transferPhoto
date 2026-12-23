@@ -24,6 +24,6 @@ with zipfile.ZipFile(io.BytesIO(data)) as bundle:
     bundle.extractall(site)
 for name in ("LICENSE", "NOTICE"):
     shutil.copyfile(vendor / name, site / (name + ".txt"))
-shutil.copyfile(root / "docs" / "receiver.html", site / "setup.html")
-with zipfile.ZipFile(site / "decimen-v0.5.3-self-test.zip", "w") as bundle:
+shutil.copyfile(root / "docs" / "receiver.html", site.parent / "setup-v0.5.3.html")
+with zipfile.ZipFile(site.parent / "decimen-v0.5.3-self-test.zip", "w") as bundle:
     bundle.writestr(zipfile.ZipInfo("expected.txt"), "Decimen v0.5.3 optical transfer succeeded.\n")

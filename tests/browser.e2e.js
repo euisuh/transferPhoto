@@ -30,9 +30,9 @@ test('camera saves a byte-identical JPEG and withholds an undecodable image', { 
         for (let index = 0; index < transfer.count; index++) {
           const pixels = await page.locator('#qr').evaluate(canvas => {
             const { width, height } = canvas;
-            return { width, height, data: Array.from(canvas.getContext('2d').getImageData(0, 0, width, height).data) };
+            return { width, height, data: new Uint8Array(canvas.getContext('2d').getImageData(0, 0, width, height).data.buffer).toBase64() };
           });
-          const code = jsQR(Uint8ClampedArray.from(pixels.data), pixels.width, pixels.height);
+          const code = jsQR(new Uint8ClampedArray(Buffer.from(pixels.data, 'base64')), pixels.width, pixels.height);
           assert.equal(JSON.parse(code.data)[4], index);
           await page.locator('#next').click();
         }

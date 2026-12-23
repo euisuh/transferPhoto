@@ -3,7 +3,7 @@ Download one portable sender. It compresses a folder into JPEG ZIP batches and
 opens the bundled Decimen sender in the browser.
 
 - Windows requirements are Python 3.8+, FFmpeg, and Chrome or Edge.
-- Android Chrome needs to cache the [pinned receiver](https://euisuh.github.io/transferPhoto/decimen/v0.5.3/setup.html) before going offline.
+- Android Chrome needs to cache the [pinned receiver](https://euisuh.github.io/transferPhoto/decimen/setup-v0.5.3.html) before going offline.
 - Decimen v0.5.3 is distributed under AGPL-3.0-or-later.
   [Corresponding source](https://github.com/bashalarmistalt/decimen-optical-transfer/tree/v0.5.3).
 

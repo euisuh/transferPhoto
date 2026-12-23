@@ -68,7 +68,7 @@ test('bundled Decimen sender transfers a portable ZIP through the cached receive
     const base = url + '/decimen/v0.5.3/';
     await page.goto(base + 'receive/');
     await page.waitForFunction(() => navigator.serviceWorker.controller);
-    await page.goto(base + 'setup.html');
+    await page.goto(url + '/decimen/setup-v0.5.3.html');
     await page.getByText('Receiver cached.', { exact: false }).waitFor();
     await context.setOffline(true);
     await page.goto(base + 'receive/');

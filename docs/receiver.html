@@ -9,20 +9,20 @@
 <main>
 <h1>Set up the Decimen v0.5.3 receiver</h1>
 <ol>
-<li><a href="./receive/">Open the receiver</a> in Android Chrome while online. Allow camera access.</li>
+<li><a href="./v0.5.3/receive/">Open the receiver</a> in Android Chrome while online. Allow camera access.</li>
 <li>Return here and check the cache status. Then turn on airplane mode, switch Wi-Fi off, and reopen the receiver.</li>
 <li>For a compatibility check, download the <a href="./decimen-v0.5.3-self-test.zip">self-test ZIP</a> on the PC and select it in the bundled sender. Scan and save it on the phone, then open <code>expected.txt</code> in the saved ZIP. It should read “Decimen v0.5.3 optical transfer succeeded.”</li>
 </ol>
 <p id="cache" role="status">Open the receiver online first to cache its files.</p>
-<p><a href="https://github.com/bashalarmistalt/decimen-optical-transfer/tree/v0.5.3">Corresponding source</a> · <a href="./LICENSE.txt">AGPL license</a> · <a href="./NOTICE.txt">Notices</a></p>
+<p><a href="https://github.com/bashalarmistalt/decimen-optical-transfer/tree/v0.5.3">Corresponding source</a> · <a href="./v0.5.3/LICENSE.txt">AGPL license</a> · <a href="./v0.5.3/NOTICE.txt">Notices</a></p>
 </main>
 <script>
 (async () => {
   const status = document.getElementById('cache');
   try {
-    const cached = await caches.match(new URL('./receive/index.html', location), { ignoreSearch: true });
-    const registration = await navigator.serviceWorker.getRegistration(location.href);
-    if (cached && registration?.active?.scriptURL === new URL('./sw.js', location).href) {
+    const cached = await caches.match(new URL('./v0.5.3/receive/index.html', location), { ignoreSearch: true });
+    const registration = await navigator.serviceWorker.getRegistration(new URL('./v0.5.3/receive/', location).href);
+    if (cached && registration?.active?.scriptURL === new URL('./v0.5.3/sw.js', location).href) {
       status.textContent = 'Receiver cached. Reopen it in airplane mode to verify offline access.';
     }
   } catch {

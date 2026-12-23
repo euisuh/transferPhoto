@@ -11,7 +11,7 @@ Move photos from an offline Windows PC to Android using animated QR codes.
 ## Quick start
 
 1. Download and verify the portable sender from [Releases](https://github.com/euisuh/transferPhoto/releases).
-2. On Android Chrome, follow the [receiver setup](https://euisuh.github.io/transferPhoto/decimen/v0.5.3/setup.html) and confirm it reopens offline.
+2. On Android Chrome, follow the [receiver setup](https://euisuh.github.io/transferPhoto/decimen/setup-v0.5.3.html) and confirm it reopens offline.
 3. On Windows, run `py -3 -I -S transfer_photos.py "C:\Photos"`. Select a generated ZIP in the sender, then scan and save it on the phone.
 
 ![QR code for the Android receiver setup](docs/receiver-qr.png)
