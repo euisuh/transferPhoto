@@ -122,13 +122,13 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
     for photo in sorted(source.iterdir()):
         try:
             if is_photo(photo):
-                photos.append(photo)
+                photos.append((photo, is_heif(photo)))
         except OSError as error:
             failures.append(photo.name + ": " + str(error))
             print("FAILED " + failures[-1], flush=True)
     if not photos and not failures:
         raise ValueError("No supported images in folder (subfolders are not scanned)")
-    if any(photo.suffix.lower() in HEIF_EXTENSIONS for photo in photos):
+    if photos and all(heif for _, heif in photos):
         require_heif_ffmpeg(executable)
     if output is None:
         try:
@@ -143,7 +143,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
     sender = unpack_sender(output)
     converted = []
     print("Output: " + str(output), flush=True)
-    for index, photo in enumerate(photos, 1):
+    for index, (photo, _) in enumerate(photos, 1):
         destination = output / "jpeg" / (photo.name + ".jpg")
         try:
             original_size = photo.stat().st_size

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  FFMPEG_RELEASE: autobuild-2026-12-22-12-44
+  REQUIRE_HEIF_ASSEMBLY: "1"
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -20,8 +24,18 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install pinned FFmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-8.1.tar.xz
+          repo=FFmpeg-Builds/FFmpeg-Builds
+          digest=$(gh api "repos/$repo/releases/tags/$FFMPEG_RELEASE" --jq ".assets[] | select(.name == \"$asset\") | .digest")
+          [[ "$digest" =~ ^sha256:[[:xdigit:]]{64}$ ]]
+          gh release download "$FFMPEG_RELEASE" --repo "$repo" --pattern "$asset" --dir "$RUNNER_TEMP"
+          echo "${digest#sha256:}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${asset%.tar.xz}/bin" >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm test
       - run: npm run build
@@ -42,5 +56,20 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
-      - run: choco install ffmpeg --yes --no-progress
+      - name: Install pinned FFmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $asset = 'ffmpeg-n8.1.4-43-gfc652537fd-win64-lgpl-8.1.zip'
+          $repo = 'FFmpeg-Builds/FFmpeg-Builds'
+          $release = gh api "repos/$repo/releases/tags/$env:FFMPEG_RELEASE" | ConvertFrom-Json
+          $digest = ($release.assets | Where-Object name -eq $asset).digest
+          if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw 'Missing FFmpeg SHA-256' }
+          gh release download $env:FFMPEG_RELEASE --repo $repo --pattern $asset --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $digest.Substring(7)) { throw 'FFmpeg SHA-256 mismatch' }
+          Expand-Archive $archive $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($asset) + '/bin') |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: python -m unittest discover -s tests -p 'test_*.py'

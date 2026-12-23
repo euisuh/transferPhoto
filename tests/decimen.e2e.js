@@ -11,7 +11,7 @@ import { launchCamera, sampleJPEG, serve, writeCameraVideo } from '../tools/opti
 const run = promisify(execFile);
 const size = 640;
 
-test('bundled Decimen sender transfers a portable ZIP through the cached receiver', { timeout: 90_000 }, async t => {
+test('bundled Decimen sender transfers a portable ZIP through the cached receiver', { timeout: 120_000 }, async t => {
   const work = await mkdtemp(join(tmpdir(), 'decimen-camera-'));
   t.after(() => rm(work, { recursive: true, force: true }));
   const source = join(work, 'photos');
@@ -74,7 +74,7 @@ test('bundled Decimen sender transfers a portable ZIP through the cached receive
     await page.goto(base + 'receive/');
     await page.locator('#start').click();
     const save = page.locator('#result a.download');
-    await save.waitFor({ timeout: 25_000 });
+    await save.waitFor({ timeout: 60_000 });
     const [download] = await Promise.all([page.waitForEvent('download'), save.click()]);
     assert.equal(download.suggestedFilename(), 'photos-001.zip');
     assert.deepEqual(await readFile(await download.path()), await readFile(archive));

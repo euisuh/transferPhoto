@@ -107,13 +107,25 @@ class PortableTests(unittest.TestCase):
         self.assertFalse(output.exists())
 
     def test_old_ffmpeg_refuses_heif_before_creating_output(self):
-        (self.root / "photo.HEIF").touch()
+        shutil.copyfile(ROOT / "tests" / "fixtures" / "tiled.heic", self.root / "misnamed.jpg")
         output = self.root / "output"
         with patch.object(portable, "find_ffmpeg", return_value="test-old-ffmpeg"), \
              patch.object(portable.subprocess, "check_output", return_value=b"ffmpeg version 7.1.3-static\n"):
             with self.assertRaisesRegex(ValueError, "FFmpeg 8.1"):
                 portable.prepare(self.root, output)
         self.assertFalse(output.exists())
+
+    def test_old_ffmpeg_still_processes_other_photos_in_mixed_folder(self):
+        shutil.copyfile(ROOT / "tests" / "fixtures" / "tiled.heic", self.root / "misnamed.jpg")
+        photo = self.root / "good.heic"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64",
+                        "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", str(photo)],
+                       check=True, capture_output=True)
+        with patch.object(portable, "require_heif_ffmpeg", side_effect=ValueError("Requires FFmpeg 8.1")):
+            _, archives, failures = portable.prepare(self.root, self.root / "output")
+        self.assertEqual(failures, ["misnamed.jpg: Requires FFmpeg 8.1"])
+        with zipfile.ZipFile(archives[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["good.heic.jpg"])
 
     def test_inaccessible_photo_is_reported_alongside_saved_zip(self):
         blocked = self.root.resolve() / "blocked.jpg"
