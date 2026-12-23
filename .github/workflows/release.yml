@@ -37,8 +37,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          curl -fsSL --max-time 15 https://euisuh.github.io/transferPhoto/decimen/setup-v0.5.3.html >/dev/null
-          curl -fsSL --max-time 15 https://euisuh.github.io/transferPhoto/decimen/v0.5.3/receive/ >/dev/null
+          python3 tools/build_receiver.py _site
+          base=https://euisuh.github.io/transferPhoto/decimen
+          for pair in "setup-v0.5.3.html:setup-v0.5.3.html" "v0.5.3/receive/:v0.5.3/receive/index.html" "v0.5.3/index.html:v0.5.3/index.html"; do
+            url="$base/${pair%%:*}"; file="_site/decimen/${pair##*:}"
+            deployed=$(curl -fsSL --max-time 15 "$url" | sha256sum | cut -d' ' -f1)
+            test "$deployed" = "$(sha256sum "$file" | cut -d' ' -f1)" || { echo "Deployed $url differs from pinned receiver"; exit 1; }
+          done
           python3 tools/build_portable.py
           git diff --exit-code
           python3 tools/build_portable.py --version "$RELEASE_TAG"

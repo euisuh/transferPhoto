@@ -16,8 +16,10 @@ import re
 import stat
 import sys
 import shutil
+import struct
 import subprocess
 import tempfile
+import time
 import webbrowser
 import zipfile
 import zlib
@@ -79,6 +81,16 @@ def make_batches(photos, output, limit=BATCH_BYTES):
             publish_file(candidate, archive, allow_copy=True)
         archives.append(archive)
     return archives
+
+
+def write_manifest(output, archives):
+    """manifest.json beside the ZIPs: batch order and per-photo SHA-256 to check extracted files."""
+    batches = []
+    for index, archive in enumerate(archives, 1):
+        with zipfile.ZipFile(archive) as bundle:
+            photos = {name: hashlib.sha256(bundle.read(name)).hexdigest() for name in bundle.namelist()}
+        batches.append({"batch": index, "of": len(archives), "zip": archive.name, "photos": photos})
+    (output / "manifest.json").write_text(json.dumps(batches, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def find_ffmpeg(command):
@@ -149,6 +161,8 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
             original_size = photo.stat().st_size
             # Reserve the stored ZIP headers and UTF-8 filename for a one-photo batch.
             budget = min(MAX_BYTES, limit - 22 - zip_entry_overhead(destination) + 1)
+            if budget < 1:
+                raise ValueError("filename too long for batch limit; raise --batch-mib/--batch-seconds")
             size = compress(photo, destination, edge, quality, budget, executable)
             converted.append(destination)
             print("[%d/%d] %s: %s -> %s bytes" % (index, len(photos), photo.name,
@@ -160,6 +174,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
     if failures:
         (output / "errors.txt").write_text("\n".join(failures), encoding="utf-8")
     archives = make_batches(converted, output, limit=limit)
+    write_manifest(output, archives)
     if not archives:
         raise ValueError("All images failed. See " + str(output / "errors.txt"))
     estimate_rate = bytes_per_second or FALLBACK_BYTES_PER_SECOND

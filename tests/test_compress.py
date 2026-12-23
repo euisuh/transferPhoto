@@ -176,6 +176,79 @@ class CompressionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No supported photos"):
             compress_tree(empty, self.output)
 
+    def exif_jpeg(self, path, size, tags):
+        """A JPEG with a standard-library-built EXIF block: tags = (orientation, DateTimeOriginal or None)."""
+        import struct
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"testsrc2=size={size}", "-frames:v", "1", "-update", "1", str(path)], check=True)
+        orientation, stamp = tags
+        entries = [(0x112, 3, 1, struct.pack(">HH", orientation, 0))]
+        data = b""
+        if stamp:
+            entries.append((0x8769, 4, 1, struct.pack(">I", 8 + 2 + 12 * 2 + 4)))
+            data = struct.pack(">H", 1) + struct.pack(">HHII", 0x9003, 2, 20, 8 + 2 + 24 + 4 + 18) \
+                + struct.pack(">I", 0) + stamp.encode() + b"\0"
+        ifd = struct.pack(">H", len(entries)) + b"".join(struct.pack(">HHI", *e[:3]) + e[3] for e in entries)
+        body = b"Exif\0\0MM\0*" + struct.pack(">I", 8) + ifd + struct.pack(">I", 0) + data
+        jpeg = path.read_bytes()
+        path.write_bytes(jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(body) + 2) + body + jpeg[2:])
+
+    def probe(self, path, entries):
+        return json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_frames", "-show_entries", entries, "-of", "json", str(path)]))["frames"][0]
+
+    def test_exif_orientation_is_applied_not_lost_with_the_tag(self):
+        photo = self.root / "rotated.jpg"
+        self.exif_jpeg(photo, "400x200", (6, None))
+        out = self.root / "out.jpg"
+        compress(photo, out)
+        frame = self.probe(out, "frame=width,height")
+        self.assertEqual((frame["width"], frame["height"]), (200, 400))
+
+    def test_capture_date_survives_without_gps_and_sets_mtime_and_zip_time(self):
+        import time, zipfile
+        photo = self.root / "dated.jpg"
+        self.exif_jpeg(photo, "320x240", (1, "2019:01:02 03:04:05"))
+        out = self.root / "out.jpg"
+        compress(photo, out)
+        tags = self.probe(out, "frame_tags")["tags"]
+        self.assertEqual([v for k, v in tags.items() if k.endswith("DateTimeOriginal")], ["2019:01:02 03:04:05"])
+        self.assertNotIn(b"GPS", out.read_bytes())
+        self.assertEqual(time.localtime(out.stat().st_mtime)[:6], (2019, 1, 2, 3, 4, 5))
+        archive = self.root / "a.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.write(out, "out.jpg")
+        with zipfile.ZipFile(archive) as bundle:
+            stamp = bundle.infolist()[0].date_time  # ZIP stores 2-second resolution
+        self.assertEqual(stamp[:5], (2019, 1, 2, 3, 4))
+        self.assertIn(stamp[5], (4, 5))
+
+    def test_undated_photo_falls_back_to_source_mtime(self):
+        import time
+        os.utime(self.photo, (1_500_000_000, 1_500_000_000))
+        out = self.root / "out.jpg"
+        compress(self.photo, out)
+        self.assertEqual(int(out.stat().st_mtime), 1_500_000_000)
+
+    def test_small_image_with_tight_budget_needs_few_ffmpeg_runs(self):
+        photo = self.root / "small.png"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=500x500", "-frames:v", "1", str(photo)], check=True)
+        real = subprocess.run
+        runs = []
+        def counting(command, **kwargs):
+            if command[0] == "ffmpeg":
+                runs.append(command)
+            return real(command, **kwargs)
+        with patch("compress.subprocess.run", side_effect=counting):
+            size = compress(photo, self.root / "out.jpg", max_bytes=12_000)
+        self.assertLess(size, 12_000)
+        self.assertLessEqual(len(runs), 3)
+
+    def test_max_bytes_must_be_positive(self):
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            compress(self.photo, self.root / "out.jpg", max_bytes=0)
+
 
 if __name__ == "__main__":
     unittest.main()

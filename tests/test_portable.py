@@ -1,6 +1,7 @@
 import hashlib
 from html.parser import HTMLParser
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -76,6 +77,27 @@ class PortableTests(unittest.TestCase):
         link.assert_called_once()
         with zipfile.ZipFile(archive) as bundle:
             self.assertEqual(bundle.read(photo.name), b"photo")
+
+    def test_overlong_filename_fails_fast_and_manifest_lists_hashes(self):
+        long_name = self.root / (("여" * 200) + ".jpg")
+        good = self.root / "good.jpg"
+        long_name.touch()
+        good.touch()
+        output = self.root / "output"
+        calls = []
+
+        def compress(source, destination, edge, quality, max_bytes, ffmpeg):
+            calls.append(source.name)
+            destination.parent.mkdir(exist_ok=True)
+            return destination.write_bytes(b"jpeg")
+
+        with patch.object(portable, "compress", compress):
+            _, archives, failures = portable.prepare(self.root, output, batch_seconds=1, bytes_per_second=1100)
+        self.assertEqual(calls, ["good.jpg"])
+        self.assertIn("filename too long for batch limit", failures[0])
+        manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest, [{"batch": 1, "of": 1, "zip": archives[0].name,
+                                     "photos": {"good.jpg.jpg": hashlib.sha256(b"jpeg").hexdigest()}}])
 
     def test_batches_split_at_actual_size_including_unicode_zip_headers(self):
         photos = []

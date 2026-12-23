@@ -16,8 +16,10 @@ import re
 import stat
 import sys
 import shutil
+import struct
 import subprocess
 import tempfile
+import time
 import webbrowser
 import zipfile
 import zlib
@@ -115,12 +117,57 @@ def publish_file(candidate, destination, allow_copy=False):
                 destination.unlink()
                 raise
 
+def tool(ffmpeg, name):
+    executable = shutil.which(ffmpeg)
+    if executable is None:
+        raise ValueError("FFmpeg was not found")
+    return str(Path(executable).resolve().with_name(name + (".exe" if os.name == "nt" else "")))
+
+def capture_time(source, ffmpeg):
+    """EXIF DateTimeOriginal as epoch seconds, else the file's mtime."""
+    try:
+        out = subprocess.check_output([
+            tool(ffmpeg, "ffprobe"), "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+            "-show_frames", "-read_intervals", "%+#1", "-show_entries", "frame_tags",
+            "-of", "json", str(source)], stderr=subprocess.DEVNULL, timeout=10)
+        # FFmpeg 9 names it "ExifIFD/DateTimeOriginal", 8.x "DateTimeOriginal".
+        tag = next(v for k, v in json.loads(out)["frames"][0]["tags"].items() if k.endswith("DateTimeOriginal"))
+        return time.mktime(time.strptime(tag, "%Y:%m:%d %H:%M:%S"))
+    except (OSError, ValueError, OverflowError, KeyError, IndexError, StopIteration, subprocess.SubprocessError):
+        return source.stat().st_mtime
+
+def add_exif(jpeg, when):
+    """Insert an EXIF block holding only Orientation=1 and DateTimeOriginal (no GPS or camera data)."""
+    stamp = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(when)).encode() + b"\0"
+    tiff = (b"MM\0*" + struct.pack(">I", 8)
+            + struct.pack(">H", 2) + struct.pack(">HHIHH", 0x112, 3, 1, 1, 0)
+            + struct.pack(">HHII", 0x8769, 4, 1, 38) + struct.pack(">I", 0)
+            + struct.pack(">H", 1) + struct.pack(">HHII", 0x9003, 2, 20, 56) + struct.pack(">I", 0)
+            + stamp)
+    body = b"Exif\0\0" + tiff
+    if jpeg[:2] != b"\xff\xd8" or len(stamp) != 20:
+        return jpeg
+    return jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(body) + 2) + body + jpeg[2:]
+
+def jpeg_size(data):
+    """(width, height) from the first SOF marker."""
+    i = 2
+    while i + 9 < len(data):
+        marker = data[i + 1]
+        if data[i] == 0xff and 0xc0 <= marker <= 0xcf and marker not in (0xc4, 0xc8, 0xcc):
+            return struct.unpack(">HH", data[i + 5:i + 9])[::-1]
+        i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    raise ValueError("No JPEG dimensions found")
+
 def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffmpeg="ffmpeg"):
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be at least 1")
     source = source.resolve()
     heif = is_heif(source)
     if heif:
         require_heif_ffmpeg(ffmpeg)
         check_heif_grid(source, ffmpeg)
+    when = capture_time(source, ffmpeg)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
@@ -144,12 +191,22 @@ def compress(source, destination, edge=2048, quality=3, max_bytes=MAX_BYTES, ffm
                 ], check=True, capture_output=True, timeout=60)
             except subprocess.TimeoutExpired as error:
                 raise ValueError("FFmpeg timed out after 60 seconds") from error
-            if candidate.stat().st_size < max_bytes:
+            data = candidate.read_bytes()
+            # Dates only: the capture time keeps phone galleries in order; GPS stays stripped.
+            stamped = add_exif(data, when)
+            if len(stamped) < max_bytes:
+                candidate.write_bytes(stamped)
+                os.utime(candidate, (when, when))
                 publish_file(candidate, destination, allow_copy=True)
                 return destination.stat().st_size
             if edge <= 16:
                 break
-            edge = max(16, int(edge * 0.8))
+            # Output size scales with area: jump to the edge that should fit, 5% margin.
+            try:
+                edge = min(edge - 1, int(max(jpeg_size(data)) * (max_bytes / len(data)) ** 0.5 * 0.95))
+            except ValueError:
+                edge = int(edge * 0.8)
+            edge = max(16, edge)
         raise ValueError(f"Cannot compress below {max_bytes} bytes: {source}")
 
 # Release assets and license notices; no download occurs on the internal PC.
@@ -206,6 +263,16 @@ def make_batches(photos, output, limit=BATCH_BYTES):
             publish_file(candidate, archive, allow_copy=True)
         archives.append(archive)
     return archives
+
+
+def write_manifest(output, archives):
+    """manifest.json beside the ZIPs: batch order and per-photo SHA-256 to check extracted files."""
+    batches = []
+    for index, archive in enumerate(archives, 1):
+        with zipfile.ZipFile(archive) as bundle:
+            photos = {name: hashlib.sha256(bundle.read(name)).hexdigest() for name in bundle.namelist()}
+        batches.append({"batch": index, "of": len(archives), "zip": archive.name, "photos": photos})
+    (output / "manifest.json").write_text(json.dumps(batches, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def find_ffmpeg(command):
@@ -276,6 +343,8 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
             original_size = photo.stat().st_size
             # Reserve the stored ZIP headers and UTF-8 filename for a one-photo batch.
             budget = min(MAX_BYTES, limit - 22 - zip_entry_overhead(destination) + 1)
+            if budget < 1:
+                raise ValueError("filename too long for batch limit; raise --batch-mib/--batch-seconds")
             size = compress(photo, destination, edge, quality, budget, executable)
             converted.append(destination)
             print("[%d/%d] %s: %s -> %s bytes" % (index, len(photos), photo.name,
@@ -287,6 +356,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
     if failures:
         (output / "errors.txt").write_text("\n".join(failures), encoding="utf-8")
     archives = make_batches(converted, output, limit=limit)
+    write_manifest(output, archives)
     if not archives:
         raise ValueError("All images failed. See " + str(output / "errors.txt"))
     estimate_rate = bytes_per_second or FALLBACK_BYTES_PER_SECOND
