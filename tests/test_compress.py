@@ -155,8 +155,12 @@ class CompressionTests(unittest.TestCase):
 
     def test_scan_error_is_reported_alongside_success(self):
         blocked = self.source / "blocked"
+        real_walk = os.walk
 
-        def walk(folder, onerror):
+        def walk(folder, onerror, **kwargs):
+            if kwargs:
+                yield from real_walk(folder, onerror=onerror, **kwargs)
+                return
             self.assertEqual(folder, self.source.resolve())
             onerror(PermissionError(13, "Permission denied", str(blocked.resolve())))
             yield str(self.photo.parent.resolve()), [], [self.photo.name]
