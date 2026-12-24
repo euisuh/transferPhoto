@@ -99,8 +99,10 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(calls, ["good.jpg"])
         self.assertIn("filename too long for batch limit", failures[0])
         manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest, [{"batch": 1, "of": 1, "zip": archives[0].name,
-                                     "photos": {"good.jpg.jpg": hashlib.sha256(b"jpeg").hexdigest()}}])
+        self.assertEqual(manifest[0]["photos"], {"good.jpg.jpg": hashlib.sha256(b"jpeg").hexdigest()})
+        self.assertEqual((manifest[0]["batch"], manifest[0]["of"], manifest[0]["zip"]), (1, 1, archives[0].name))
+        self.assertEqual(manifest[0]["sources"]["good.jpg.jpg"]["sha256"], hashlib.sha256(b"").hexdigest())
+        self.assertEqual(manifest[0]["settings"]["edge"], 2048)
 
     def test_verify_reports_missing_and_mismatched_extracted_files(self):
         folder = self.root / "extracted"
@@ -314,6 +316,145 @@ class PortableTests(unittest.TestCase):
                 with zipfile.ZipFile(archives[0]) as bundle:
                     self.assertEqual(bundle.namelist(), ["loose.jpg.jpg"])
                 self.assertIn("SKIPPED 1 earlier output folder(s): qr-photos-old", (output / "TRANSFER-STEPS.txt").read_text())
+
+    def test_earlier_output_without_manifest_is_skipped_after_interrupted_run(self):
+        (self.root / "x.jpg").touch()
+        parent = self.root.parent
+        def interrupt(*args):
+            raise KeyboardInterrupt
+        with patch.object(portable, "compress", interrupt), self.assertRaises(KeyboardInterrupt):
+            portable.prepare(self.root, parent / "partial")
+        self.assertFalse((parent / "partial" / "manifest.json").exists())
+        shutil.move(str(parent / "partial"), str(self.root / "qr-photos-old"))  # user later scans the parent folder
+        with patch.object(portable, "compress", self.fake_compress):
+            _, archives, failures = portable.prepare(self.root, parent / "out", recursive=True)
+        self.assertEqual(failures, [])
+        with zipfile.ZipFile(archives[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["x.jpg.jpg"])
+        self.assertIn("SKIPPED 1 earlier output folder(s): qr-photos-old", (parent / "out" / "TRANSFER-STEPS.txt").read_text())
+
+    def test_symlinked_photo_and_folder_are_reported_not_dropped(self):
+        other = self.root.parent / "other"
+        other.mkdir()
+        (other / "b.jpg").touch()
+        (self.root / "x.jpg").touch()
+        try:
+            os.symlink(other / "b.jpg", self.root / "l.jpg")
+            os.symlink(other, self.root / "linked", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not permitted")
+        with patch.object(portable, "compress", self.fake_compress):
+            _, archives, failures = portable.prepare(self.root, self.root.parent / "o", recursive=True)
+        self.assertEqual(sorted(f.split(":")[0] for f in failures), ["l.jpg", "linked"])
+        with zipfile.ZipFile(archives[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["x.jpg.jpg"])
+
+    def test_verify_ignores_jpeg_folder_inside_the_output_folder(self):
+        output = self.root / "out"
+        (output / "jpeg").mkdir(parents=True)
+        (output / "jpeg" / "a.jpg").write_bytes(b"a")
+        (output / "manifest.json").write_text(json.dumps([{"batch": 1, "of": 1, "zip": "z", "photos": {
+            "a.jpg": hashlib.sha256(b"a").hexdigest()}}]))
+        self.assertEqual(portable.verify(output), (0, ["a.jpg"], []))
+
+    def test_since_manifest_sends_only_new_or_changed_photos(self):
+        (self.root / "a.jpg").write_bytes(b"1")
+        (self.root / "b.jpg").write_bytes(b"2")
+        def compress(source, destination, *args):
+            destination.parent.mkdir(exist_ok=True)
+            return destination.write_bytes(source.read_bytes())
+        with patch.object(portable, "compress", compress):
+            _, first, _ = portable.prepare(self.root, self.root.parent / "r1")
+            self.assertEqual(portable.prepare(self.root, self.root.parent / "r2", since=[self.root.parent / "r1" / "manifest.json"]),
+                             (None, [], []))
+            self.assertFalse((self.root.parent / "r2").exists())  # nothing new: no output folder left behind
+            (self.root / "b.jpg").write_bytes(b"changed")
+            (self.root / "c.jpg").write_bytes(b"3")
+            _, second, _ = portable.prepare(self.root, self.root.parent / "r3", since=[self.root.parent / "r1" / "manifest.json"])
+        with zipfile.ZipFile(second[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["b.jpg.jpg", "c.jpg.jpg"])
+        self.assertIn("UNCHANGED 1", (self.root.parent / "r3" / "TRANSFER-STEPS.txt").read_text())
+
+    def test_since_skips_unchanged_sources_before_compress_and_ignores_mtime_and_batch_size(self):
+        (self.root / "a.jpg").write_bytes(b"1")
+        calls = []
+        def compress(source, destination, *args):
+            calls.append(source.name)
+            destination.parent.mkdir(exist_ok=True)
+            return destination.write_bytes(source.read_bytes())
+        first_manifest = self.root.parent / "r1" / "manifest.json"
+        with patch.object(portable, "compress", compress):
+            portable.prepare(self.root, self.root.parent / "r1")
+            os.utime(self.root / "a.jpg", ns=(1_000_000_000, 1_000_000_000))  # copied folder: same bytes, new mtime
+            self.assertEqual(portable.prepare(self.root, self.root.parent / "r2", batch_mib=1, since=[first_manifest])[0], None)
+            self.assertEqual(calls, ["a.jpg"])  # compress ran only for the first run
+            portable.prepare(self.root, self.root.parent / "r3", edge=1024, since=[first_manifest])  # settings changed
+        self.assertEqual(calls, ["a.jpg", "a.jpg"])
+
+    def test_since_mixed_unchanged_and_failed_reports_both_and_exits_nonzero(self):
+        (self.root / "a.jpg").write_bytes(b"1")
+        def compress(source, destination, *args):
+            destination.parent.mkdir(exist_ok=True)
+            return destination.write_bytes(source.read_bytes())
+        with patch.object(portable, "compress", compress):
+            portable.prepare(self.root, self.root.parent / "r1")
+            (self.root / "bad.jpg").write_bytes(b"x")
+            (self.root / "bad.jpg").chmod(0)
+            self.addCleanup((self.root / "bad.jpg").chmod, 0o600)
+            if os.access(self.root / "bad.jpg", os.R_OK):
+                self.skipTest("cannot make an unreadable file")
+            with self.assertRaisesRegex(ValueError, "Nothing new: 1 unchanged, 1 failed"):
+                portable.prepare(self.root, self.root.parent / "r2", since=[self.root.parent / "r1" / "manifest.json"])
+
+    def test_since_cli_with_nothing_new_exits_zero(self):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240",
+                        "-frames:v", "1", str(self.root / "p.png")], check=True, capture_output=True)
+        run = lambda out, *extra: subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), str(self.root),
+                                                  "--output", str(self.root.parent / out), "--no-open", *extra],
+                                                 capture_output=True, text=True)
+        self.assertEqual(run("r1").returncode, 0)
+        second = run("r2", "--since", str(self.root.parent / "r1" / "manifest.json"))
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("Nothing new: 1 unchanged, 0 failed", second.stdout)
+        self.assertFalse((self.root.parent / "r2").exists())
+
+    def test_real_ffmpeg_second_run_marks_photo_unchanged(self):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240",
+                        "-frames:v", "1", str(self.root / "p.png")], check=True, capture_output=True)
+        portable.prepare(self.root, self.root.parent / "r1")
+        self.assertIsNone(portable.prepare(self.root, self.root.parent / "r2",
+                                           since=[self.root.parent / "r1" / "manifest.json"])[0])
+
+    def test_verify_rejects_missing_folder_instead_of_listing_everything_missing(self):
+        manifest = self.root / "m.json"
+        manifest.write_text(json.dumps([{"batch": 1, "of": 1, "zip": "z", "photos": {"a.jpg": "0"}}]))
+        with self.assertRaisesRegex(ValueError, "Folder does not exist"):
+            portable.verify(self.root / "typo", manifest)
+        result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), "--verify",
+                                 str(self.root / "typo"), "--manifest", str(manifest)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("RESEND", result.stdout)
+
+    def test_is_link_detects_mount_point_reparse_tag_without_path_is_junction(self):
+        class Info:
+            st_reparse_tag = portable.MOUNT_POINT_TAG
+        with patch.object(portable.os, "name", "nt"), patch.object(portable.os, "lstat", return_value=Info()), \
+                patch.object(Path, "is_symlink", return_value=False):
+            self.assertTrue(portable.is_link(self.root))
+            Info.st_reparse_tag = 0
+            self.assertFalse(portable.is_link(self.root))
+
+    @unittest.skipUnless(os.name == "nt", "junctions are Windows-only")
+    def test_junction_folder_is_reported_not_followed(self):
+        (self.root / "x.jpg").touch()
+        loop = self.root / "loop"
+        result = subprocess.run(["cmd", "/c", "mklink", "/J", str(loop), str(self.root)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with patch.object(portable, "compress", self.fake_compress):
+            _, archives, failures = portable.prepare(self.root, self.root.parent / "o", recursive=True)
+        self.assertEqual([f.split(":")[0] for f in failures], ["loop"])
+        with zipfile.ZipFile(archives[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["x.jpg.jpg"])
 
     def test_case_only_flattened_name_collision_is_reported_clearly(self):
         (self.root / "A").mkdir()
