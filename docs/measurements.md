@@ -12,7 +12,7 @@
      > transfer-report.json
    ```
 
-5. Use the median successful `bytes_per_second` with the sender's `--bytes-per-second` option. To contribute, submit a PR adding a row below and include the three results, the calibration hash, and any failures in the PR description.
+5. Use the median successful `bytes_per_second` with the sender's `--bytes-per-second` option. To contribute without a PR, open a [measurement report](../../../issues/new?template=measurement.yml) with the JSON. Or submit a PR adding a row below and include the three results, the calibration hash, and any failures in the PR description.
 
 | Phone | Chrome | Display | Codes | Bytes/frame | FPS | Median bytes/sec | Successful runs |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |

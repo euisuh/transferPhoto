@@ -360,7 +360,7 @@ def find_ffmpeg(command):
             path = path.with_suffix(".exe")
         candidates = [Path(entry) / path for entry in os.get_exec_path() if Path(entry).is_absolute()]
     else:
-        return None
+        candidates = [path.resolve()]  # relative path with a directory: resolve against the current folder
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate.resolve())
@@ -368,10 +368,12 @@ def find_ffmpeg(command):
 
 
 def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
-            batch_mib=32, batch_seconds=None, bytes_per_second=None):
+            batch_mib=32, batch_seconds=None, bytes_per_second=None, recursive=False, top_level_only=False):
     source = Path(source).resolve()
     if not source.is_dir():
         raise ValueError("Image folder does not exist: " + str(source))
+    if output is None and source.parent == source:
+        raise ValueError("Source is a drive root; pass --output with a writable path outside it")
     if not 16 <= edge <= 32768 or not 1 <= quality <= 31:
         raise ValueError("Use edge 16-32768 and quality 1-31")
     executable = find_ffmpeg(ffmpeg)
@@ -388,17 +390,28 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         limit = min(limit, batch_seconds * bytes_per_second)
         if limit < 1024:
             raise ValueError("Time-based batch limit must be at least 1024 bytes")
-    photos, failures = [], []
-    for photo in sorted(source.iterdir()):
+    photos, failures, skipped, names = [], [], [], {}
+    for photo in sorted(source.rglob("*") if recursive else source.iterdir()):
+        relative = photo.relative_to(source)
+        flat = "__".join(relative.parts)  # flat ZIP contract: 2019/IMG_1.jpg -> 2019__IMG_1.jpg
         try:
             if is_photo(photo):
-                photos.append((photo, is_heif(photo)))
-        except OSError as error:
-            failures.append(photo.name + ": " + str(error))
+                if flat in names:
+                    raise ValueError("name collides with " + str(names[flat]))
+                names[flat] = relative
+                photos.append((photo, is_heif(photo), flat))
+            elif not recursive and photo.is_dir() and not photo.is_symlink() and any(
+                    is_photo(inner) for inner in photo.rglob("*")):
+                skipped.append(photo.name)
+        except (OSError, ValueError) as error:
+            failures.append(flat + ": " + str(error))
             print("FAILED " + failures[-1], flush=True)
+    if skipped and not top_level_only:
+        raise ValueError("Subfolders contain photos that would not be sent: %s. "
+                         "Use --recursive to include them, or --top-level-only to skip them." % ", ".join(skipped))
     if not photos and not failures:
-        raise ValueError("No supported images in folder (subfolders are not scanned)")
-    if photos and all(heif for _, heif in photos):
+        raise ValueError("No supported images in folder (use --recursive to scan subfolders)")
+    if photos and all(heif for _, heif, _ in photos):
         require_heif_ffmpeg(executable)
     if output is None:
         try:
@@ -407,14 +420,14 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
             raise ValueError("Cannot create output beside the input folder. Pass --output with a writable path.") from error
     else:
         output = Path(output).resolve()
-        if output == source or output in source.parents:
-            raise ValueError("Output cannot be the input folder or its parent")
+        if output == source or output in source.parents or source in output.parents:
+            raise ValueError("Output cannot be the input folder, its parent, or inside it")
         output.mkdir(parents=True, exist_ok=False)
     sender = unpack_sender(output)
     converted = []
     print("Output: " + str(output), flush=True)
-    for index, (photo, _) in enumerate(photos, 1):
-        destination = output / "jpeg" / (photo.name + ".jpg")
+    for index, (photo, _, flat) in enumerate(photos, 1):
+        destination = output / "jpeg" / (flat + ".jpg")
         try:
             original_size = photo.stat().st_size
             # Reserve the stored ZIP headers and UTF-8 filename for a one-photo batch.
@@ -423,12 +436,12 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
                 raise ValueError("filename too long for batch limit; raise --batch-mib/--batch-seconds")
             size = compress(photo, destination, edge, quality, budget, executable)
             converted.append(destination)
-            print("[%d/%d] %s: %s -> %s bytes" % (index, len(photos), photo.name,
+            print("[%d/%d] %s: %s -> %s bytes" % (index, len(photos), flat,
                   format(original_size, ","), format(size, ",")), flush=True)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             detail = error.stderr.decode(errors="replace") if isinstance(error, subprocess.CalledProcessError) else str(error)
-            failures.append(photo.name + ": " + detail)
-            print("FAILED " + photo.name + ": " + detail, flush=True)
+            failures.append(flat + ": " + detail)
+            print("FAILED " + flat + ": " + detail, flush=True)
     if failures:
         (output / "errors.txt").write_text("\n".join(failures), encoding="utf-8")
     archives = make_batches(converted, output, limit=limit)
@@ -448,6 +461,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "After extracting on any PC: py -3 transfer_photos.py --verify <extracted folder> --manifest manifest.json",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
+    ] + (["SKIPPED %d subfolder(s) (not scanned): %s" % (len(skipped), ", ".join(skipped))] if skipped else []) + [
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (
             format(estimate_rate, ","),
             "" if bytes_per_second else ", ideal fallback setting"),
@@ -469,6 +483,8 @@ def main():
     parser.add_argument("--batch-mib", type=int, default=32, help="Maximum ZIP size in MiB (1–32)")
     parser.add_argument("--batch-seconds", type=int, help="Target transfer time at the measured data rate")
     parser.add_argument("--bytes-per-second", type=int, help="Measured ZIP bytes per transfer second")
+    parser.add_argument("--recursive", action="store_true", help="Include subfolders; names flatten to 2019__IMG_1.jpg")
+    parser.add_argument("--top-level-only", action="store_true", help="Send only loose photos; skip photo subfolders instead of failing")
     parser.add_argument("--verify", type=Path, metavar="FOLDER", help="Check extracted photos in FOLDER against --manifest")
     parser.add_argument("--manifest", type=Path, help="manifest.json for --verify (default: FOLDER/manifest.json)")
     parser.add_argument("--no-open", action="store_true", help="Prepare files without opening a browser")
@@ -495,7 +511,8 @@ def main():
         else:
             folder = args.folder
         sender, _, failures = prepare(folder, args.output, args.edge, args.quality, args.ffmpeg,
-                                      args.batch_mib, args.batch_seconds, args.bytes_per_second)
+                                      args.batch_mib, args.batch_seconds, args.bytes_per_second,
+                                      args.recursive, args.top_level_only)
         if not args.no_open:
             if not webbrowser.open(sender.as_uri()):
                 print("Open this file in Chrome/Edge: " + str(sender))

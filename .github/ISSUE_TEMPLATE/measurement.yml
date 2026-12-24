@@ -1,0 +1,31 @@
+name: Measurement report
+description: Report a physical-device transfer run of the calibration ZIP
+title: "Measurement: <phone model>"
+labels: [measurement]
+body:
+  - type: markdown
+    attributes:
+      value: Follow docs/measurements.md. Run `tools/transfer_report.py` after verifying the received calibration ZIP and paste its JSON below.
+  - type: input
+    id: phone
+    attributes: {label: Phone model, placeholder: Pixel 8}
+    validations: {required: true}
+  - type: input
+    id: chrome
+    attributes: {label: Chrome version}
+    validations: {required: true}
+  - type: input
+    id: screen
+    attributes: {label: Sender display model, resolution and refresh rate}
+    validations: {required: true}
+  - type: input
+    id: settings
+    attributes: {label: "Codes / bytes per frame / fps", placeholder: "1 / 1465 / 24"}
+    validations: {required: true}
+  - type: textarea
+    id: report
+    attributes: {label: transfer_report.py JSON (one block per successful run), render: json}
+    validations: {required: true}
+  - type: textarea
+    id: failures
+    attributes: {label: Stalled or failed runs}
