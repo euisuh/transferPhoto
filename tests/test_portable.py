@@ -22,7 +22,8 @@ class PortableTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name) / "src"  # outputs go beside it, never inside
+        self.root.mkdir()
 
     def test_only_one_script_with_isolated_standard_python_prepares_verified_zip(self):
         script = self.root / "transfer_photos.py"
@@ -39,11 +40,12 @@ class PortableTests(unittest.TestCase):
         shutil.copyfile(photo, nested / "do-not-send.png")
         output = self.root / "prepared"
         result = subprocess.run([sys.executable, "-I", "-S", str(script), str(source),
-                                 "--output", str(output), "--no-open", "--batch-mib", "1",
+                                 "--output", str(output), "--no-open", "--top-level-only", "--batch-mib", "1",
                                  "--bytes-per-second", "30000", "--batch-seconds", "30"], cwd=self.root,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("QR Photo Transfer " + portable.VERSION, result.stdout)
+        self.assertIn("SKIPPED 1 subfolder(s) (not scanned): nested", (output / "TRANSFER-STEPS.txt").read_text())
         self.assertEqual(photo.read_bytes(), original)
         archives = list(output.glob("*.zip"))
         self.assertEqual(len(archives), 1)
@@ -84,7 +86,7 @@ class PortableTests(unittest.TestCase):
         good = self.root / "good.jpg"
         long_name.touch()
         good.touch()
-        output = self.root / "output"
+        output = self.root.parent / "output"
         calls = []
 
         def compress(source, destination, edge, quality, max_bytes, ffmpeg):
@@ -158,14 +160,14 @@ class PortableTests(unittest.TestCase):
     def test_missing_ffmpeg_fails_before_creating_output(self):
         photo = self.root / "photo.jpg"
         photo.write_bytes(b"placeholder")
-        output = self.root / "output"
+        output = self.root.parent / "output"
         with self.assertRaisesRegex(ValueError, "FFmpeg not found"):
             portable.prepare(self.root, output, ffmpeg="ffmpeg-does-not-exist-for-test")
         self.assertFalse(output.exists())
 
     def test_old_ffmpeg_refuses_heif_before_creating_output(self):
         shutil.copyfile(ROOT / "tests" / "fixtures" / "tiled.heic", self.root / "misnamed.jpg")
-        output = self.root / "output"
+        output = self.root.parent / "output"
         with patch.object(portable, "find_ffmpeg", return_value="test-old-ffmpeg"), \
              patch.object(portable.subprocess, "check_output", return_value=b"ffmpeg version 7.1.3-static\n"):
             with self.assertRaisesRegex(ValueError, "FFmpeg 8.1"):
@@ -179,7 +181,7 @@ class PortableTests(unittest.TestCase):
                         "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", str(photo)],
                        check=True, capture_output=True)
         with patch.object(portable, "require_heif_ffmpeg", side_effect=ValueError("Requires FFmpeg 8.1")):
-            _, archives, failures = portable.prepare(self.root, self.root / "output")
+            _, archives, failures = portable.prepare(self.root, self.root.parent / "output")
         self.assertEqual(failures, ["misnamed.jpg: Requires FFmpeg 8.1"])
         with zipfile.ZipFile(archives[0]) as bundle:
             self.assertEqual(bundle.namelist(), ["good.heic.jpg"])
@@ -199,7 +201,7 @@ class PortableTests(unittest.TestCase):
             destination.parent.mkdir()
             return destination.write_bytes(b"jpeg")
 
-        output = self.root / "output"
+        output = self.root.parent / "output"
         with patch.object(Path, "lstat", lstat), patch.object(portable, "compress", compress):
             _, archives, failures = portable.prepare(self.root, output)
         self.assertEqual(len(archives), 1)
@@ -209,7 +211,7 @@ class PortableTests(unittest.TestCase):
     def test_measured_rate_controls_zip_sizes_and_estimates(self):
         for name in ("a.jpg", "b.jpg"):
             (self.root / name).touch()
-        output = self.root / "output"
+        output = self.root.parent / "output"
 
         def compress(source, destination, edge, quality, max_bytes, ffmpeg):
             self.assertLess(max_bytes, 1024)
@@ -226,7 +228,7 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(steps.count("(~2 s)"), 2)
 
     def test_invalid_time_budget_fails_before_creating_output(self):
-        output = self.root / "output"
+        output = self.root.parent / "output"
         with self.assertRaisesRegex(ValueError, "requires positive seconds"):
             portable.prepare(self.root, output, batch_seconds=2)
         with self.assertRaisesRegex(ValueError, "at least 1024 bytes"):
@@ -255,6 +257,119 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(portable.find_ffmpeg(str(executable)), str(executable.resolve()))
         with patch.dict(os.environ, {"PATH": str(self.root)}):
             self.assertEqual(portable.find_ffmpeg("ffmpeg"), str(executable.resolve()))
+
+    def fake_compress(self, source, destination, edge, quality, max_bytes, ffmpeg):
+        destination.parent.mkdir(exist_ok=True)
+        return destination.write_bytes(b"jpeg")
+
+    def test_subfolder_photos_fail_unless_recursive_or_top_level_only(self):
+        (self.root / "loose.jpg").touch()
+        (self.root / "2019").mkdir()
+        (self.root / "2019" / "IMG_1.jpg").touch()
+        (self.root / "empty").mkdir()
+        with patch.object(portable, "compress", self.fake_compress):
+            with self.assertRaisesRegex(ValueError, "Subfolders contain photos.*2019"):
+                portable.prepare(self.root, self.root.parent / "o1")
+            self.assertFalse((self.root.parent / "o1").exists())
+            _, archives, _ = portable.prepare(self.root, self.root.parent / "o2", top_level_only=True)
+            _, recursive, _ = portable.prepare(self.root, self.root.parent / "o3", recursive=True)
+        with zipfile.ZipFile(archives[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["loose.jpg.jpg"])
+        with zipfile.ZipFile(recursive[0]) as bundle:
+            self.assertEqual(bundle.namelist(), ["2019__IMG_1.jpg.jpg", "loose.jpg.jpg"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions as non-root")
+    def test_unreadable_subfolder_is_reported_in_both_modes(self):
+        (self.root / "a.jpg").touch()
+        locked = self.root / "locked"
+        locked.mkdir()
+        (locked / "b.jpg").touch()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        for index, options in enumerate(({}, {"recursive": True}, {"top_level_only": True})):
+            with patch.object(portable, "compress", self.fake_compress):
+                _, archives, failures = portable.prepare(self.root, self.root.parent / ("s%d" % index), **options)
+            self.assertEqual([failure.split(":")[0] for failure in failures], ["locked"], options)
+            with zipfile.ZipFile(archives[0]) as bundle:
+                self.assertEqual(bundle.namelist(), ["a.jpg.jpg"])
+
+    def test_scope_flags_are_mutually_exclusive(self):
+        result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), str(self.root),
+                                 "--recursive", "--top-level-only"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not allowed with", result.stderr)
+
+    def test_earlier_output_folder_is_skipped_and_listed(self):
+        (self.root / "loose.jpg").touch()
+        old = self.root / "qr-photos-old"
+        (old / "jpeg").mkdir(parents=True)
+        (old / "jpeg" / "x.jpg.jpg").touch()
+        (old / "manifest.json").write_text("[]")
+        (old / "sender.html").write_text("")
+        with patch.object(portable, "compress", self.fake_compress):
+            for index, options in enumerate(({}, {"recursive": True})):
+                output = self.root.parent / ("e%d" % index)
+                _, archives, failures = portable.prepare(self.root, output, **options)
+                self.assertEqual(failures, [])
+                with zipfile.ZipFile(archives[0]) as bundle:
+                    self.assertEqual(bundle.namelist(), ["loose.jpg.jpg"])
+                self.assertIn("SKIPPED 1 earlier output folder(s): qr-photos-old", (output / "TRANSFER-STEPS.txt").read_text())
+
+    def test_case_only_flattened_name_collision_is_reported_clearly(self):
+        (self.root / "A").mkdir()
+        (self.root / "A" / "x.jpg").touch()
+        (self.root / "a__x.jpg").touch()
+        with patch.object(portable, "compress", self.fake_compress):
+            _, archives, failures = portable.prepare(self.root, self.root.parent / "c1", recursive=True)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("name collides with", failures[0])
+        self.assertEqual(len(archives), 1)
+
+    def test_verify_cli_lists_zips_to_resend(self):
+        folder = self.root / "extracted"
+        folder.mkdir()
+        (folder / "a.jpg").write_bytes(b"a")
+        manifest = self.root / "manifest.json"
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        manifest.write_text(json.dumps([
+            {"batch": 1, "of": 3, "zip": "photos-001.zip", "photos": {"a.jpg": digest(b"a")}},
+            {"batch": 2, "of": 3, "zip": "photos-002.zip", "photos": {"b.jpg": digest(b"b")}},
+            {"batch": 3, "of": 3, "zip": "photos-003.zip", "photos": {"c.jpg": digest(b"c")}}]))
+        (folder / "c.jpg").write_bytes(b"bad")
+        result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), "--verify", str(folder),
+                                 "--manifest", str(manifest)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("RESEND photos-002.zip, photos-003.zip", result.stdout)
+
+    def test_nested_only_folder_is_not_silently_empty_and_names_must_not_collide(self):
+        (self.root / "a").mkdir()
+        (self.root / "a" / "b.jpg").touch()
+        with self.assertRaisesRegex(ValueError, "Subfolders contain photos"):
+            portable.prepare(self.root, self.root.parent / "o4")
+        (self.root / "a__b.jpg").touch()
+        with patch.object(portable, "compress", self.fake_compress):
+            _, archives, failures = portable.prepare(self.root, self.root.parent / "o5", recursive=True)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("name collides", failures[0])
+
+    def test_drive_root_and_output_inside_source_are_rejected(self):
+        anchor = Path(self.root.anchor)
+        with self.assertRaisesRegex(ValueError, "drive root"):
+            portable.prepare(anchor, None)
+        (self.root / "photo.jpg").touch()
+        with self.assertRaisesRegex(ValueError, "inside it"):
+            portable.prepare(self.root, self.root / "out")
+
+    def test_relative_ffmpeg_path_with_directory_resolves_from_cwd(self):
+        folder = self.root / "bin"
+        folder.mkdir()
+        executable = folder / "ffmpeg"
+        executable.touch()
+        executable.chmod(0o755)
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        self.assertEqual(portable.find_ffmpeg(os.path.join("bin", "ffmpeg")), str(executable.resolve()))
 
     def test_inaccessible_default_output_explains_output_flag(self):
         (self.root / "photo.jpg").touch()
