@@ -351,6 +351,13 @@ def verify(folder, manifest=None):
     return checked, missing, mismatched
 
 
+def resend(manifest, bad):
+    """ZIP names in the manifest that hold any of the missing or mismatched photos."""
+    bad = set(bad)
+    return [batch["zip"] for batch in json.loads(Path(manifest).read_text(encoding="utf-8"))
+            if bad & set(batch["photos"])]
+
+
 def find_ffmpeg(command):
     path = Path(command)
     if path.is_absolute():
@@ -390,19 +397,34 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         limit = min(limit, batch_seconds * bytes_per_second)
         if limit < 1024:
             raise ValueError("Time-based batch limit must be at least 1024 bytes")
-    photos, failures, skipped, names = [], [], [], {}
-    for photo in sorted(source.rglob("*") if recursive else source.iterdir()):
+    photos, failures, skipped, earlier, names, found = [], [], [], [], {}, []
+
+    def scan_error(error):  # os.walk (unlike rglob) reports unreadable folders; never drop them silently
+        name = os.path.relpath(error.filename, source) if error.filename else "."
+        failures.append(name + ": " + str(error))
+        print("FAILED " + failures[-1], flush=True)
+
+    for folder, dirs, files in os.walk(source, onerror=scan_error):
+        folder = Path(folder)
+        for name in list(dirs):  # an earlier run's output folder is not a photo folder
+            if os.path.isfile(folder / name / "manifest.json") and os.path.isfile(folder / name / "sender.html"):
+                dirs.remove(name)
+                earlier.append(str((folder / name).relative_to(source)))
+        found += [folder / name for name in files]
+    for photo in sorted(found):
         relative = photo.relative_to(source)
         flat = "__".join(relative.parts)  # flat ZIP contract: 2019/IMG_1.jpg -> 2019__IMG_1.jpg
         try:
-            if is_photo(photo):
-                if flat in names:
-                    raise ValueError("name collides with " + str(names[flat]))
-                names[flat] = relative
+            if not is_photo(photo):
+                continue
+            if recursive or len(relative.parts) == 1:
+                key = flat.casefold()  # NTFS and APFS would write A__x.jpg and a__x.jpg to one file
+                if key in names:
+                    raise ValueError("name collides with " + str(names[key]))
+                names[key] = relative
                 photos.append((photo, is_heif(photo), flat))
-            elif not recursive and photo.is_dir() and not photo.is_symlink() and any(
-                    is_photo(inner) for inner in photo.rglob("*")):
-                skipped.append(photo.name)
+            elif relative.parts[0] not in skipped:
+                skipped.append(relative.parts[0])
         except (OSError, ValueError) as error:
             failures.append(flat + ": " + str(error))
             print("FAILED " + failures[-1], flush=True)
@@ -461,7 +483,8 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "After extracting on any PC: py -3 transfer_photos.py --verify <extracted folder> --manifest manifest.json",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
-    ] + (["SKIPPED %d subfolder(s) (not scanned): %s" % (len(skipped), ", ".join(skipped))] if skipped else []) + [
+    ] + (["SKIPPED %d subfolder(s) (not scanned): %s" % (len(skipped), ", ".join(skipped))] if skipped else []
+         ) + (["SKIPPED %d earlier output folder(s): %s" % (len(earlier), ", ".join(earlier))] if earlier else []) + [
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (
             format(estimate_rate, ","),
             "" if bytes_per_second else ", ideal fallback setting"),
@@ -483,8 +506,9 @@ def main():
     parser.add_argument("--batch-mib", type=int, default=32, help="Maximum ZIP size in MiB (1–32)")
     parser.add_argument("--batch-seconds", type=int, help="Target transfer time at the measured data rate")
     parser.add_argument("--bytes-per-second", type=int, help="Measured ZIP bytes per transfer second")
-    parser.add_argument("--recursive", action="store_true", help="Include subfolders; names flatten to 2019__IMG_1.jpg")
-    parser.add_argument("--top-level-only", action="store_true", help="Send only loose photos; skip photo subfolders instead of failing")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--recursive", action="store_true", help="Include subfolders; names flatten to 2019__IMG_1.jpg")
+    scope.add_argument("--top-level-only", action="store_true", help="Send only loose photos; skip photo subfolders instead of failing")
     parser.add_argument("--verify", type=Path, metavar="FOLDER", help="Check extracted photos in FOLDER against --manifest")
     parser.add_argument("--manifest", type=Path, help="manifest.json for --verify (default: FOLDER/manifest.json)")
     parser.add_argument("--no-open", action="store_true", help="Prepare files without opening a browser")
@@ -501,6 +525,8 @@ def main():
         for name in mismatched:
             print("MISMATCH " + name)
         print("%d OK; %d missing; %d mismatched" % (checked, len(missing), len(mismatched)))
+        if missing or mismatched:
+            print("RESEND " + ", ".join(resend(args.manifest or args.verify / "manifest.json", missing + mismatched)))
         raise SystemExit(bool(missing or mismatched))
     try:
         if args.folder is None:

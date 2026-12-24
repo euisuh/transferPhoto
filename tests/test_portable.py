@@ -278,6 +278,69 @@ class PortableTests(unittest.TestCase):
         with zipfile.ZipFile(recursive[0]) as bundle:
             self.assertEqual(bundle.namelist(), ["2019__IMG_1.jpg.jpg", "loose.jpg.jpg"])
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs POSIX permissions as non-root")
+    def test_unreadable_subfolder_is_reported_in_both_modes(self):
+        (self.root / "a.jpg").touch()
+        locked = self.root / "locked"
+        locked.mkdir()
+        (locked / "b.jpg").touch()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        for index, options in enumerate(({}, {"recursive": True}, {"top_level_only": True})):
+            with patch.object(portable, "compress", self.fake_compress):
+                _, archives, failures = portable.prepare(self.root, self.root.parent / ("s%d" % index), **options)
+            self.assertEqual([failure.split(":")[0] for failure in failures], ["locked"], options)
+            with zipfile.ZipFile(archives[0]) as bundle:
+                self.assertEqual(bundle.namelist(), ["a.jpg.jpg"])
+
+    def test_scope_flags_are_mutually_exclusive(self):
+        result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), str(self.root),
+                                 "--recursive", "--top-level-only"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not allowed with", result.stderr)
+
+    def test_earlier_output_folder_is_skipped_and_listed(self):
+        (self.root / "loose.jpg").touch()
+        old = self.root / "qr-photos-old"
+        (old / "jpeg").mkdir(parents=True)
+        (old / "jpeg" / "x.jpg.jpg").touch()
+        (old / "manifest.json").write_text("[]")
+        (old / "sender.html").write_text("")
+        with patch.object(portable, "compress", self.fake_compress):
+            for index, options in enumerate(({}, {"recursive": True})):
+                output = self.root.parent / ("e%d" % index)
+                _, archives, failures = portable.prepare(self.root, output, **options)
+                self.assertEqual(failures, [])
+                with zipfile.ZipFile(archives[0]) as bundle:
+                    self.assertEqual(bundle.namelist(), ["loose.jpg.jpg"])
+                self.assertIn("SKIPPED 1 earlier output folder(s): qr-photos-old", (output / "TRANSFER-STEPS.txt").read_text())
+
+    def test_case_only_flattened_name_collision_is_reported_clearly(self):
+        (self.root / "A").mkdir()
+        (self.root / "A" / "x.jpg").touch()
+        (self.root / "a__x.jpg").touch()
+        with patch.object(portable, "compress", self.fake_compress):
+            _, archives, failures = portable.prepare(self.root, self.root.parent / "c1", recursive=True)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("name collides with", failures[0])
+        self.assertEqual(len(archives), 1)
+
+    def test_verify_cli_lists_zips_to_resend(self):
+        folder = self.root / "extracted"
+        folder.mkdir()
+        (folder / "a.jpg").write_bytes(b"a")
+        manifest = self.root / "manifest.json"
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        manifest.write_text(json.dumps([
+            {"batch": 1, "of": 3, "zip": "photos-001.zip", "photos": {"a.jpg": digest(b"a")}},
+            {"batch": 2, "of": 3, "zip": "photos-002.zip", "photos": {"b.jpg": digest(b"b")}},
+            {"batch": 3, "of": 3, "zip": "photos-003.zip", "photos": {"c.jpg": digest(b"c")}}]))
+        (folder / "c.jpg").write_bytes(b"bad")
+        result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "transfer_photos.py"), "--verify", str(folder),
+                                 "--manifest", str(manifest)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("RESEND photos-002.zip, photos-003.zip", result.stdout)
+
     def test_nested_only_folder_is_not_silently_empty_and_names_must_not_collide(self):
         (self.root / "a").mkdir()
         (self.root / "a" / "b.jpg").touch()
