@@ -269,6 +269,7 @@ MIB = 1024 * 1024
 MARKER = ".qr-photo-transfer"  # written first, so an interrupted run is still recognised
 BATCH_BYTES = 32 * MIB
 FALLBACK_BYTES_PER_SECOND = 1465 * 24
+MOUNT_POINT_TAG = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT: Windows junctions and volume mounts
 
 
 def unpack_sender(output):
@@ -319,19 +320,27 @@ def make_batches(photos, output, limit=BATCH_BYTES):
     return archives
 
 
-def write_manifest(output, archives):
-    """manifest.json beside the ZIPs: batch order and per-photo SHA-256 to check extracted files."""
+def write_manifest(output, archives, sources=None, settings=None):
+    """manifest.json beside the ZIPs: batch order and per-photo SHA-256 to check extracted files.
+    "sources" (size, mtime_ns, SHA-256 of each original) and "settings" let --since skip unchanged photos
+    without re-encoding them."""
     batches = []
     for index, archive in enumerate(archives, 1):
         with zipfile.ZipFile(archive) as bundle:
             photos = {name: hashlib.sha256(bundle.read(name)).hexdigest() for name in bundle.namelist()}
-        batches.append({"batch": index, "of": len(archives), "zip": archive.name, "photos": photos})
+        batch = {"batch": index, "of": len(archives), "zip": archive.name, "photos": photos}
+        if sources is not None:
+            batch["sources"] = {name: sources[name] for name in photos if name in sources}
+            batch["settings"] = settings
+        batches.append(batch)
     (output / "manifest.json").write_text(json.dumps(batches, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def verify(folder, manifest=None):
     """Hash extracted photos against manifest.json. Returns (checked, missing, mismatched)."""
     folder = Path(folder)
+    if not folder.is_dir():  # rglob on a missing folder finds nothing and would report every photo missing
+        raise ValueError("Folder does not exist: " + str(folder))
     manifest = Path(manifest) if manifest else folder / "manifest.json"
     batches = json.loads(manifest.read_text(encoding="utf-8"))
     found = {}
@@ -354,9 +363,42 @@ def verify(folder, manifest=None):
 
 
 def load_since(paths):
-    """(zip-entry name, sha256) pairs already sent according to earlier manifests."""
-    return {(name, digest) for path in paths for batch in json.loads(Path(path).read_text(encoding="utf-8"))
-            for name, digest in batch["photos"].items()}
+    """{zip-entry name: [(output sha256, source fingerprint or None, settings or None), ...]} from earlier manifests."""
+    sent = {}
+    for path in paths:
+        for batch in json.loads(Path(path).read_text(encoding="utf-8")):
+            for name, digest in batch["photos"].items():
+                sent.setdefault(name, []).append((digest, batch.get("sources", {}).get(name), batch.get("settings")))
+    return sent
+
+
+def is_link(path):
+    """Symlink, or on Windows a junction/mount point (Path.is_junction needs Python 3.12)."""
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            return os.lstat(path).st_reparse_tag == MOUNT_POINT_TAG
+        except (OSError, AttributeError):
+            return False
+    return False
+
+
+def fingerprint(path):
+    info = path.stat()
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha256": digest.hexdigest()}
+
+
+def unchanged_since(sent, name, source, settings):
+    """True when an earlier manifest holds this photo with the same original bytes and settings."""
+    for _, old, old_settings in sent.get(name, ()):
+        if old and old_settings == settings and old["size"] == source["size"] and old["sha256"] == source["sha256"]:
+            return True
+    return False
 
 
 def resend(manifest, bad):
@@ -418,7 +460,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         folder = Path(folder)
         for name in list(dirs):
             path = folder / name
-            if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            if is_link(path):
                 dirs.remove(name)  # never follow links (loops, or silently leaving the folder)
                 failures.append(str(path.relative_to(source)) + ": symlink/junction folder, not followed")
                 print("FAILED " + failures[-1], flush=True)
@@ -450,6 +492,27 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
                          "Use --recursive to include them, or --top-level-only to skip them." % ", ".join(skipped))
     if not photos and not failures:
         raise ValueError("No supported images in folder (use --recursive to scan subfolders)")
+    settings = {"edge": edge, "quality": quality, "version": VERSION}
+    sources, unchanged, fresh = {}, [], []
+    for entry in photos:  # skip photos an earlier manifest already holds, before any FFmpeg work
+        name = entry[2] + ".jpg"
+        try:
+            sources[name] = fingerprint(entry[0])
+        except OSError as error:
+            failures.append(entry[2] + ": " + str(error))
+            print("FAILED " + failures[-1], flush=True)
+            continue
+        if unchanged_since(sent, name, sources[name], settings):
+            unchanged.append(name)
+        else:
+            fresh.append(entry)
+    photos = fresh
+    if not photos and unchanged:
+        message = "Nothing new: %d unchanged, %d failed. No output created." % (len(unchanged), len(failures))
+        if failures:
+            raise ValueError(message)
+        print(message, flush=True)
+        return None, [], failures
     if photos and all(heif for _, heif, _ in photos):
         require_heif_ffmpeg(executable)
     if output is None:
@@ -484,19 +547,16 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
             print("FAILED " + flat + ": " + detail, flush=True)
     if failures:
         (output / "errors.txt").write_text("\n".join(failures), encoding="utf-8")
-    unchanged = []
-    if sent:
-        for destination in converted[:]:
-            name = destination.name
-            if (name, hashlib.sha256(destination.read_bytes()).hexdigest()) in sent:
-                converted.remove(destination)
-                unchanged.append(name)
-        if unchanged and not converted and not failures:
-            raise ValueError("Nothing new: all %d photos match --since manifest(s). See %s" % (len(unchanged), output))
+    for destination in converted[:]:  # manifests from older versions hold no source fingerprint: compare output hashes
+        digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+        if any(old is None and old_digest == digest for old_digest, old, _ in sent.get(destination.name, ())):
+            converted.remove(destination)
+            unchanged.append(destination.name)
     archives = make_batches(converted, output, limit=limit)
-    write_manifest(output, archives)
+    write_manifest(output, archives, sources, settings)
     if not archives:
-        raise ValueError("All images failed. See " + str(output / "errors.txt"))
+        raise ValueError("Nothing to send: %d unchanged, %d failed. See %s" % (
+            len(unchanged), len(failures), output / "errors.txt"))
     estimate_rate = bytes_per_second or FALLBACK_BYTES_PER_SECOND
     steps = [
         "PHONE: Open https://euisuh.github.io/transferPhoto/decimen/v0.5.3/receive/ in Chrome before going offline.",
@@ -569,7 +629,7 @@ def main():
         sender, _, failures = prepare(folder, args.output, args.edge, args.quality, args.ffmpeg,
                                       args.batch_mib, args.batch_seconds, args.bytes_per_second,
                                       args.recursive, args.top_level_only, args.since)
-        if not args.no_open:
+        if sender and not args.no_open:
             if not webbrowser.open(sender.as_uri()):
                 print("Open this file in Chrome/Edge: " + str(sender))
     except KeyboardInterrupt:
