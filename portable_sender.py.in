@@ -32,6 +32,7 @@ BUNDLED_ASSETS = "@ASSETS@"
 SENDER_SHA256 = "b3c1445849dcde2c8f0562de55b9ea9f8966a1eb37c04abdedf05da5ffb8efde"
 VERSION = "@VERSION@"
 MIB = 1024 * 1024
+MARKER = ".qr-photo-transfer"  # written first, so an interrupted run is still recognised
 BATCH_BYTES = 32 * MIB
 FALLBACK_BYTES_PER_SECOND = 1465 * 24
 
@@ -100,8 +101,9 @@ def verify(folder, manifest=None):
     manifest = Path(manifest) if manifest else folder / "manifest.json"
     batches = json.loads(manifest.read_text(encoding="utf-8"))
     found = {}
+    own = manifest.resolve().parent == folder.resolve()  # the output folder itself: its jpeg/ is not proof of arrival
     for path in folder.rglob("*"):
-        if path.is_file():
+        if path.is_file() and not (own and path.relative_to(folder).parts[0] == "jpeg"):
             found.setdefault(path.name, []).append(path)
     checked, missing, mismatched = 0, [], []
     for batch in batches:
@@ -115,6 +117,12 @@ def verify(folder, manifest=None):
     if not checked and not missing and not mismatched:
         raise ValueError("Manifest lists no photos")
     return checked, missing, mismatched
+
+
+def load_since(paths):
+    """(zip-entry name, sha256) pairs already sent according to earlier manifests."""
+    return {(name, digest) for path in paths for batch in json.loads(Path(path).read_text(encoding="utf-8"))
+            for name, digest in batch["photos"].items()}
 
 
 def resend(manifest, bad):
@@ -141,7 +149,8 @@ def find_ffmpeg(command):
 
 
 def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
-            batch_mib=32, batch_seconds=None, bytes_per_second=None, recursive=False, top_level_only=False):
+            batch_mib=32, batch_seconds=None, bytes_per_second=None, recursive=False, top_level_only=False,
+            since=()):
     source = Path(source).resolve()
     if not source.is_dir():
         raise ValueError("Image folder does not exist: " + str(source))
@@ -158,6 +167,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         raise ValueError("--batch-seconds requires positive seconds and --bytes-per-second")
     if bytes_per_second is not None and bytes_per_second < 1:
         raise ValueError("--bytes-per-second must be positive")
+    sent = load_since(since)
     limit = batch_mib * MIB
     if batch_seconds is not None:
         limit = min(limit, batch_seconds * bytes_per_second)
@@ -172,15 +182,22 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
 
     for folder, dirs, files in os.walk(source, onerror=scan_error):
         folder = Path(folder)
-        for name in list(dirs):  # an earlier run's output folder is not a photo folder
-            if os.path.isfile(folder / name / "manifest.json") and os.path.isfile(folder / name / "sender.html"):
-                dirs.remove(name)
-                earlier.append(str((folder / name).relative_to(source)))
+        for name in list(dirs):
+            path = folder / name
+            if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                dirs.remove(name)  # never follow links (loops, or silently leaving the folder)
+                failures.append(str(path.relative_to(source)) + ": symlink/junction folder, not followed")
+                print("FAILED " + failures[-1], flush=True)
+            elif os.path.isfile(path / MARKER) or (os.path.isfile(path / "manifest.json") and os.path.isfile(path / "sender.html")):
+                dirs.remove(name)  # an earlier run's output folder is not a photo folder
+                earlier.append(str(path.relative_to(source)))
         found += [folder / name for name in files]
     for photo in sorted(found):
         relative = photo.relative_to(source)
         flat = "__".join(relative.parts)  # flat ZIP contract: 2019/IMG_1.jpg -> 2019__IMG_1.jpg
         try:
+            if photo.is_symlink() and photo.suffix.lower() in EXTENSIONS:
+                raise ValueError("symlink, not followed")
             if not is_photo(photo):
                 continue
             if recursive or len(relative.parts) == 1:
@@ -211,6 +228,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         if output == source or output in source.parents or source in output.parents:
             raise ValueError("Output cannot be the input folder, its parent, or inside it")
         output.mkdir(parents=True, exist_ok=False)
+    (output / MARKER).write_text("qr-photo-transfer output\n", encoding="utf-8")
     sender = unpack_sender(output)
     converted = []
     print("Output: " + str(output), flush=True)
@@ -232,6 +250,15 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
             print("FAILED " + flat + ": " + detail, flush=True)
     if failures:
         (output / "errors.txt").write_text("\n".join(failures), encoding="utf-8")
+    unchanged = []
+    if sent:
+        for destination in converted[:]:
+            name = destination.name
+            if (name, hashlib.sha256(destination.read_bytes()).hexdigest()) in sent:
+                converted.remove(destination)
+                unchanged.append(name)
+        if unchanged and not converted and not failures:
+            raise ValueError("Nothing new: all %d photos match --since manifest(s). See %s" % (len(unchanged), output))
     archives = make_batches(converted, output, limit=limit)
     write_manifest(output, archives)
     if not archives:
@@ -250,6 +277,7 @@ def prepare(source, output=None, edge=2048, quality=3, ffmpeg="ffmpeg",
         "ZIP batch limit: %s bytes. Originals unchanged." % format(limit, ","),
         "Prepared %d photos; %d failed; %d ZIP batch(es)." % (len(converted), len(failures), len(archives)),
     ] + (["SKIPPED %d subfolder(s) (not scanned): %s" % (len(skipped), ", ".join(skipped))] if skipped else []
+         ) + (["UNCHANGED %d photo(s) already in --since manifest(s), not re-sent" % len(unchanged)] if unchanged else []
          ) + (["SKIPPED %d earlier output folder(s): %s" % (len(earlier), ", ".join(earlier))] if earlier else []) + [
         "", "ZIPs to send (estimates at %s bytes/sec%s):" % (
             format(estimate_rate, ","),
@@ -275,6 +303,8 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--recursive", action="store_true", help="Include subfolders; names flatten to 2019__IMG_1.jpg")
     scope.add_argument("--top-level-only", action="store_true", help="Send only loose photos; skip photo subfolders instead of failing")
+    parser.add_argument("--since", type=Path, action="append", default=[], metavar="MANIFEST",
+                        help="Earlier manifest.json; send only photos new or changed since (repeatable)")
     parser.add_argument("--verify", type=Path, metavar="FOLDER", help="Check extracted photos in FOLDER against --manifest")
     parser.add_argument("--manifest", type=Path, help="manifest.json for --verify (default: FOLDER/manifest.json)")
     parser.add_argument("--no-open", action="store_true", help="Prepare files without opening a browser")
@@ -304,7 +334,7 @@ def main():
             folder = args.folder
         sender, _, failures = prepare(folder, args.output, args.edge, args.quality, args.ffmpeg,
                                       args.batch_mib, args.batch_seconds, args.bytes_per_second,
-                                      args.recursive, args.top_level_only)
+                                      args.recursive, args.top_level_only, args.since)
         if not args.no_open:
             if not webbrowser.open(sender.as_uri()):
                 print("Open this file in Chrome/Edge: " + str(sender))
